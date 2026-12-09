@@ -1,0 +1,649 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:22:28 +0800
+Subject: [PATCH 8/9] fix(metal): order MetalFX work with MTLEvent and handle
+ typeless/sRGB texture copies
+
+- Bracket Batch::metal (MetalFX) with MTLEvent signal/wait tied to the submission fence so subsequent render passes do not read stale previous-frame textures when MTLFXTemporalScaler fails to update its MTLFence (fixes 64x64 hair/DOF blocks on Apple M6).
+- Bind MTLDevice_newEvent and MTLCommandBuffer_encode{Signal,WaitFor}Event in victory-metal.
+- Use format-matched views for linear<->sRGB texture blits and buffer staging for mismatched same-block-size typeless family copies (e.g. R16_TYPELESS color<->depth), eliminating Metal validation errors.
+- Add M6 GPU regression tests in tests/metalfx.rs and tests/copies.rs.
+---
+ crates/victory-d3d12/src/stubs.rs     |   2 +-
+ crates/victory-d3d12/src/submit.rs    | 116 ++++++++---
+ crates/victory-d3d12/src/textures.rs  |  29 ++-
+ crates/victory-d3d12/tests/copies.rs  |  56 +++++
+ crates/victory-d3d12/tests/metalfx.rs | 282 ++++++++++++++++++++++++++
+ crates/victory-metal/src/external.rs  |   8 +-
+ crates/victory-metal/src/lib.rs       |   8 +
+ 7 files changed, 464 insertions(+), 37 deletions(-)
+
+diff --git a/crates/victory-d3d12/src/stubs.rs b/crates/victory-d3d12/src/stubs.rs
+index 5c82d962f30a2aed7d750ccb9aa0d78478da267b..cef6267459780da2885a4dcc09a8bcd9f522d211 100644
+--- a/crates/victory-d3d12/src/stubs.rs
++++ b/crates/victory-d3d12/src/stubs.rs
+@@ -1665,7 +1665,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
+                     };
+                     for slice in 0..d.slices.min(s.slices) {
+                         self.push(Cmd::TextureToTexture {
+-                            src: s.texture,
++                            src: textures::blit_source(s, d),
+                             src_level: level,
+                             src_slice: slice,
+                             src_origin: [0; 3],
+diff --git a/crates/victory-d3d12/src/submit.rs b/crates/victory-d3d12/src/submit.rs
+index 6bee17546acdb47309430713a2c60e915ab42e26..904681e86e4822482f65fa53b34249daf067ca9c 100644
+--- a/crates/victory-d3d12/src/submit.rs
++++ b/crates/victory-d3d12/src/submit.rs
+@@ -662,6 +662,13 @@ impl Batch {
+     /// encodes into `cmdbuf` with the fence every encoder of ours waits for and
+     /// updates (`Order::D3d12` work before it is joined onto that fence first).
+     /// The callback owns its command buffer, regardless of the timing and debug settings.
++    ///
++    /// The fence does not order the work itself: a MetalFX temporal scaler given
++    /// it does not update it behind its last write (macOS 27.2, M6: a render pass
++    /// after the scaler that waited for the fence read the frame before, every
++    /// frame; `tests/metalfx.rs`). An event does, between two copies of ours that
++    /// tie it to the fence: the work starts when all before it is done, and
++    /// what waits for the fence after it starts when the work is done.
+     pub(crate) fn metal(&mut self, label: Option<&Arc<str>>, run: impl FnOnce(Handle, Handle)) {
+         self.end_encoder();
+         self.join();
+@@ -671,7 +678,17 @@ impl Batch {
+             self.notes.push(format!("recorded Metal work: {label}"));
+             m.label(cmdbuf, label);
+         }
+-        run(cmdbuf, fence(self.gpu));
++        let chain = fence(self.gpu);
++        let apart = work_event(self.gpu).zip(join_scratch(self.gpu));
++        if let Some((event, scratch)) = apart {
++            self.fence_copy(cmdbuf, scratch, &[chain], 0);
++            self.pass_event(cmdbuf, event);
++        }
++        run(cmdbuf, chain);
++        if let Some((event, scratch)) = apart {
++            self.pass_event(cmdbuf, event);
++            self.fence_copy(cmdbuf, scratch, &[], chain);
++        }
+         self.work += 1;
+         add(S::MetalWork, 1);
+         if profile() {
+@@ -679,6 +696,57 @@ impl Batch {
+         }
+         self.timed = label.cloned();
+         self.commit();
++        if apart.is_none() {
++            // Nothing on the GPU orders the work: what comes after is encoded once it is done.
++            wait_idle();
++        }
++    }
++
++    /// What `cmdbuf` encodes from here on starts when what it encoded so far is done.
++    fn pass_event(&self, cmdbuf: Handle, event: Handle) {
++        static PASSED: AtomicU64 = AtomicU64::new(0);
++        let value = PASSED.fetch_add(1, Ordering::Relaxed) + 1;
++        // SAFETY: winemetal calls on our command buffer, with no encoder open.
++        unsafe {
++            (self.gpu.wm.MTLCommandBuffer_encodeSignalEvent)(cmdbuf, event, value);
++            (self.gpu.wm.MTLCommandBuffer_encodeWaitForEvent)(cmdbuf, event, value);
++        }
++    }
++
++    /// A blit encoder of its own in `cmdbuf` that waits for `waits` and updates
++    /// `update` (0: none of them).
++    fn fence_copy(&self, cmdbuf: Handle, scratch: Handle, waits: &[Handle], update: Handle) {
++        let wm = self.gpu.wm;
++        let mut c = Chain::default();
++        for &fence in waits.iter().filter(|&&f| f != 0) {
++            c.push(CmdFence {
++                base: CmdBase::new(blit::WAIT_FOR_FENCE),
++                fence,
++            });
++        }
++        // An encoder with nothing in it may not run its fence commands.
++        c.push(CmdFillBuffer {
++            base: CmdBase::new(blit::FILL_BUFFER),
++            buffer: scratch,
++            offset: 0,
++            length: 4,
++            value: 0,
++        });
++        if update != 0 {
++            c.push(CmdFence {
++                base: CmdBase::new(blit::UPDATE_FENCE),
++                fence: update,
++            });
++        }
++        // SAFETY: winemetal calls on our command buffer and its new encoder;
++        // the chain lives until `encodeCommands` returns.
++        unsafe {
++            let encoder = (wm.MTLCommandBuffer_blitCommandEncoder)(cmdbuf);
++            if let Some(head) = c.link() {
++                (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head);
++            }
++            (wm.MTLCommandEncoder_endEncoding)(encoder);
++        }
+     }
+ 
+     /// Encodes a Metal acceleration-structure encoder (`MTLAccelerationStructureCommandEncoder`)
+@@ -799,36 +867,8 @@ impl Batch {
+         let Some(waits) = order::order().join(chain) else {
+             return;
+         };
+-        let wm = self.gpu.wm;
+         let cmdbuf = self.cmdbuf();
+-        // SAFETY: winemetal calls on our command buffer and its new encoder;
+-        // the chain lives until `encodeCommands` returns.
+-        unsafe {
+-            let encoder = (wm.MTLCommandBuffer_blitCommandEncoder)(cmdbuf);
+-            let mut c = Chain::default();
+-            for f in waits {
+-                c.push(CmdFence {
+-                    base: CmdBase::new(blit::WAIT_FOR_FENCE),
+-                    fence: f,
+-                });
+-            }
+-            // An encoder with nothing in it may not run its fence commands.
+-            c.push(CmdFillBuffer {
+-                base: CmdBase::new(blit::FILL_BUFFER),
+-                buffer: scratch,
+-                offset: 0,
+-                length: 4,
+-                value: 0,
+-            });
+-            c.push(CmdFence {
+-                base: CmdBase::new(blit::UPDATE_FENCE),
+-                fence: chain,
+-            });
+-            if let Some(head) = c.link() {
+-                (wm.MTLBlitCommandEncoder_encodeCommands)(encoder, head);
+-            }
+-            (wm.MTLCommandEncoder_endEncoding)(encoder);
+-        }
++        self.fence_copy(cmdbuf, scratch, &waits, chain);
+         add(S::Joins, 1);
+     }
+ 
+@@ -1154,7 +1194,7 @@ enum Kind {
+     Blit,
+ }
+ 
+-/// Four bytes of GPU memory a join's copy fills (an encoder with nothing in
++/// Four bytes of GPU memory [`Batch::fence_copy`] fills (an encoder with nothing in
+ /// it may not run its fence commands).
+ fn join_scratch(gpu: &Gpu) -> Option<Handle> {
+     static SCRATCH: OnceLock<Option<Handle>> = OnceLock::new();
+@@ -1165,6 +1205,20 @@ fn join_scratch(gpu: &Gpu) -> Option<Handle> {
+     })
+ }
+ 
++/// The event recorded Metal work is ordered with ([`Batch::metal`]).
++fn work_event(gpu: &Gpu) -> Option<Handle> {
++    static EVENT: OnceLock<Handle> = OnceLock::new();
++    let event = *EVENT.get_or_init(|| {
++        // SAFETY: a winemetal call on our device.
++        let e = unsafe { (gpu.wm.MTLDevice_newEvent)(gpu.device) };
++        if e == 0 {
++            eprintln!("victory-d3d12: no MTLEvent: recorded Metal work is waited for");
++        }
++        e
++    });
++    (event != 0).then_some(event)
++}
++
+ /// Why a submission waits for the GPU in the middle ([`Batch::drain`]).
+ #[derive(Clone, Copy)]
+ pub(crate) enum Drain {
+diff --git a/crates/victory-d3d12/src/textures.rs b/crates/victory-d3d12/src/textures.rs
+index bc252bd0ea4d20dd108d65011daf29064ba7cff8..5554b4497f2cacbd2d4f8e6a22f0e01cc982d7f6 100644
+--- a/crates/victory-d3d12/src/textures.rs
++++ b/crates/victory-d3d12/src/textures.rs
+@@ -229,6 +229,20 @@ pub(crate) fn as_format(r: &Resource, format: DXGI_FORMAT) -> Handle {
+     .0
+ }
+ 
++/// Metal blits require identical pixel formats even for a bitwise copy between
++/// linear and sRGB views of the same D3D12 texture family.
++pub(crate) fn blit_source(src: &Resource, dst: &Resource) -> Handle {
++    if linear_srgb_pair(src.format, dst.format) {
++        as_format(src, dst.desc.Format)
++    } else {
++        src.texture
++    }
++}
++
++fn linear_srgb_pair(src: u32, dst: u32) -> bool {
++    matches!((src, dst), (70, 71) | (71, 70) | (80, 81) | (81, 80))
++}
++
+ /// The `WMTTextureType` a texture of `desc` is made as.
+ fn kind_of(desc: &D3D12_RESOURCE_DESC) -> u32 {
+     match desc.Dimension {
+@@ -1010,7 +1024,7 @@ pub(crate) fn copy_region(
+                 };
+                 let (via, src_block, dst_size) = blocks_copy(s, d, dl, [x, y], [w, h, dp]);
+                 Some(Cmd::TextureToTexture {
+-                    src: s.texture,
++                    src: blit_source(s, d),
+                     src_level: sl,
+                     src_slice: ss,
+                     src_origin: [ox, oy, oz],
+@@ -1048,7 +1062,18 @@ pub(crate) fn blocks_copy(
+     let (Some(fs), Some(fd)) = (formats::of(s.desc.Format), formats::of(d.desc.Format)) else {
+         return (0, 1, size);
+     };
+-    if fs.block == fd.block || fs.bytes != fd.bytes || !blocks_via_buffer() {
++    if fs.block == fd.block {
++        // D3D12 permits raw copies within a typeless family. In particular
++        // R16_TYPELESS can have a color texture on one side and depth on the other.
++        // These Metal textures cannot be blitted directly or share a pixel-format view.
++        let stage = s.format != d.format
++            && !linear_srgb_pair(s.format, d.format)
++            && fs.bytes == fd.bytes
++            && s.desc.SampleDesc.Count == 1 && d.desc.SampleDesc.Count == 1
++            && s.format != formats::DEPTH32_STENCIL8 && d.format != formats::DEPTH32_STENCIL8;
++        return (if stage { fs.bytes } else { 0 }, fs.block, size);
++    }
++    if fs.bytes != fd.bytes || !blocks_via_buffer() {
+         return (0, fs.block, size);
+     }
+     // The destination level's texels past `at`: a block over a level
+diff --git a/crates/victory-d3d12/tests/copies.rs b/crates/victory-d3d12/tests/copies.rs
+index 1a52d7541d08a07730c013497e77a5caebbac73e..13df86fc024d95d5920e3e0f868c6a5c1e2681f6 100644
+--- a/crates/victory-d3d12/tests/copies.rs
++++ b/crates/victory-d3d12/tests/copies.rs
+@@ -1010,3 +1010,59 @@ fn partial_3d_readback_uses_the_destination_slice_stride() {
+         "first incorrect byte in the placed footprint"
+     );
+ }
++
++/// Verify the bytes after both D3D12 copy entry points, in both directions.
++/// Metal API Validation must accept each individual blit in the round trip.
++#[test]
++fn color_and_depth_family_copies_preserve_bits() {
++    let Some(device) = device() else {
++        eprintln!("no Metal device (winemetal not installed): skipped");
++        return;
++    };
++    const SIZE: u32 = 7;
++    const PITCH: u32 = 256;
++    for (src_fmt, dst_fmt, dst_flags, bytes) in [
++        (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE, 4),
++        (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 2),
++    ] {
++        let len = u64::from(PITCH * SIZE);
++        let up = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, len, D3D12_RESOURCE_STATE_GENERIC_READ);
++        let back = buffer(&device, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_STATE_COPY_DEST);
++        let color = texture(&device, SIZE, 1, src_fmt, D3D12_RESOURCE_FLAG_NONE);
++        let other = texture(&device, SIZE, 1, dst_fmt, dst_flags);
++        let returned = texture(&device, SIZE, 1, src_fmt, D3D12_RESOURCE_FLAG_NONE);
++        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++            Offset: 0,
++            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                Format: src_fmt, Width: SIZE, Height: SIZE, Depth: 1, RowPitch: PITCH,
++            },
++        };
++        let row_bytes = (SIZE * bytes) as usize;
++        let pattern: Vec<u8> = (0..len).map(|i| (i ^ (i >> 7)) as u8).collect();
++        // SAFETY: both buffers span len bytes and run waits for the command list.
++        unsafe {
++            let mut mapped = std::ptr::null_mut();
++            up.Map(0, None, Some(&mut mapped)).unwrap();
++            std::ptr::copy_nonoverlapping(pattern.as_ptr(), mapped.cast(), pattern.len());
++            up.Unmap(0, None);
++            let dst = D3D12_RESOURCE_STATE_COPY_DEST;
++            let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
++            run(&device, |list| {
++                list.CopyTextureRegion(&sub(&color, 0), 0, 0, 0, &placed(&up, footprint), None);
++                list.ResourceBarrier(&[transition(&color, dst, src)]);
++                list.CopyResource(&other, &color);
++                list.ResourceBarrier(&[transition(&other, dst, src)]);
++                list.CopyTextureRegion(&sub(&returned, 0), 0, 0, 0, &sub(&other, 0), None);
++                list.ResourceBarrier(&[transition(&returned, dst, src)]);
++                list.CopyTextureRegion(&placed(&back, footprint), 0, 0, 0, &sub(&returned, 0), None);
++            });
++            back.Map(0, None, Some(&mut mapped)).unwrap();
++            for row in 0..SIZE as usize {
++                let start = row * PITCH as usize;
++                let read = std::slice::from_raw_parts(mapped.cast::<u8>().add(start), row_bytes);
++                assert_eq!(read, &pattern[start..start + row_bytes], "{src_fmt:?} row {row}");
++            }
++            back.Unmap(0, None);
++        }
++    }
++}
+diff --git a/crates/victory-d3d12/tests/metalfx.rs b/crates/victory-d3d12/tests/metalfx.rs
+index b275c48087b6ea1ac2d499b0a187fc75a9478ca6..1bbb6d49d35156a7a0ee92989ec631336397a7ca 100644
+--- a/crates/victory-d3d12/tests/metalfx.rs
++++ b/crates/victory-d3d12/tests/metalfx.rs
+@@ -1585,3 +1585,285 @@ fn adversarial_validation_and_safety() {
+         client.mtl4_context_release(ctx);
+     }
+ }
++
++fn compile(source: &str, profile: windows::core::PCSTR) -> windows::Win32::Graphics::Direct3D::ID3DBlob {
++    let mut code = None;
++    // SAFETY: the source and names live through the call.
++    unsafe {
++        windows::Win32::Graphics::Direct3D::Fxc::D3DCompile(
++            source.as_ptr().cast(),
++            source.len(),
++            windows::core::s!("metalfx"),
++            None,
++            None,
++            windows::core::s!("main"),
++            profile,
++            0,
++            0,
++            &mut code,
++            None,
++        )
++        .expect("the shader compiles");
++    }
++    code.expect("bytecode")
++}
++
++/// A draw that samples an upscale recorded before it reads that upscale, all of
++/// it. `MTLFXTemporalScaler` does not update the fence it is given behind its
++/// last write (macOS 27.2, M6), so a render pass that waited for that fence alone
++/// ran beside the scaler and read the frame before: the title's hair pass
++/// then blurred its own last result every frame, in blocks. Each round upscales
++/// a flat colour of its own and draws the output into a target of its own.
++#[test]
++fn a_draw_reads_the_upscale_recorded_before_it() {
++    let Some(g) = gpu() else { return };
++    let client = Client::get().expect("victoryfx must load");
++    const ROUNDS: usize = 6;
++    let (iw, ih) = (960u32, 544u32);
++    let (ow, oh) = (1920u32, 1080u32);
++    let level = |round: usize| [0.15f32, 0.85, 0.35, 0.65, 0.25, 0.75][round];
++
++    let input = |format, texel: Vec<u8>| {
++        let t = g.tex_2d(iw, ih, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
++        g.upload_tex(&t, |_, row| {
++            for p in row.chunks_exact_mut(texel.len()) {
++                p.copy_from_slice(&texel);
++            }
++        });
++        t
++    };
++    let half = |v: f32| f32_to_f16_bits(v).to_le_bytes();
++    let colors: Vec<_> = (0..ROUNDS)
++        .map(|i| {
++            let v = half(level(i));
++            input(DXGI_FORMAT_R16G16B16A16_FLOAT, [v, v, v, half(1.0)].concat())
++        })
++        .collect();
++    let depth = input(DXGI_FORMAT_R32_FLOAT, 0.5f32.to_le_bytes().to_vec());
++    let motion = input(DXGI_FORMAT_R16G16_FLOAT, vec![0; 4]);
++    let output = g.tex_2d(
++        ow,
++        oh,
++        DXGI_FORMAT_R16G16B16A16_FLOAT,
++        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++    );
++    let drawn: Vec<_> = (0..ROUNDS)
++        .map(|_| {
++            g.tex_2d(
++                ow,
++                oh,
++                DXGI_FORMAT_R16G16B16A16_FLOAT,
++                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++                D3D12_RESOURCE_STATE_RENDER_TARGET,
++            )
++        })
++        .collect();
++
++    let mt_out = metal_tex(&output);
++    let c = client.caps(mt_out.device).expect("caps");
++    if (c.capabilities & caps::TEMPORAL) == 0 {
++        eprintln!("MTLFXTemporalScaler not reported on this host; skipping");
++        return;
++    }
++    let scaler = client
++        .temporal_create(&mut TemporalCreateParams {
++            device: mt_out.device,
++            color_format: MTL_RGBA16_FLOAT,
++            depth_format: MTL_R32_FLOAT,
++            motion_format: MTL_RG16_FLOAT,
++            output_format: MTL_RGBA16_FLOAT,
++            input_width: iw,
++            input_height: ih,
++            output_width: ow,
++            output_height: oh,
++            min_scale: c.min_temporal_scale.max(1.0),
++            max_scale: c.max_temporal_scale.max(2.0),
++            ..Default::default()
++        })
++        .expect("a temporal scaler");
++
++    // SAFETY: plain D3D12 calls on objects that outlive them.
++    unsafe {
++        let vs = compile(
++            "float4 main(uint i : SV_VertexID) : SV_Position \
++             { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }",
++            windows::core::s!("vs_5_0"),
++        );
++        let ps = compile(
++            "Texture2D<float4> t : register(t0); \
++             float4 main(float4 p : SV_Position) : SV_Target { return t.Load(int3(p.xy, 0)); }",
++            windows::core::s!("ps_5_0"),
++        );
++        let range = D3D12_DESCRIPTOR_RANGE1 {
++            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
++            NumDescriptors: 1,
++            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
++            ..Default::default()
++        };
++        let table = D3D12_ROOT_PARAMETER1 {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
++                    NumDescriptorRanges: 1,
++                    pDescriptorRanges: &range,
++                },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++        };
++        let mut blob = None;
++        victory_d3d12::D3D12SerializeVersionedRootSignature(
++            &D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
++                Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
++                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
++                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
++                        NumParameters: 1,
++                        pParameters: &table,
++                        ..Default::default()
++                    },
++                },
++            },
++            &mut blob,
++            std::ptr::null_mut(),
++        )
++        .ok()
++        .expect("a root signature");
++        let blob = blob.expect("a root signature");
++        let root: ID3D12RootSignature = g
++            .device
++            .CreateRootSignature(
++                0,
++                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()),
++            )
++            .expect("a root signature");
++        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++            pRootSignature: std::mem::transmute_copy(&root),
++            VS: D3D12_SHADER_BYTECODE {
++                pShaderBytecode: vs.GetBufferPointer(),
++                BytecodeLength: vs.GetBufferSize(),
++            },
++            PS: D3D12_SHADER_BYTECODE {
++                pShaderBytecode: ps.GetBufferPointer(),
++                BytecodeLength: ps.GetBufferSize(),
++            },
++            SampleMask: u32::MAX,
++            RasterizerState: D3D12_RASTERIZER_DESC {
++                FillMode: D3D12_FILL_MODE_SOLID,
++                CullMode: D3D12_CULL_MODE_NONE,
++                DepthClipEnable: true.into(),
++                ..Default::default()
++            },
++            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++            NumRenderTargets: 1,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            ..Default::default()
++        };
++        desc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
++        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
++        let pso: ID3D12PipelineState = g.device.CreateGraphicsPipelineState(&desc).expect("a pipeline");
++
++        let heap = |kind, count, flags| -> ID3D12DescriptorHeap {
++            g.device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: kind,
++                    NumDescriptors: count,
++                    Flags: flags,
++                    NodeMask: 0,
++                })
++                .expect("a descriptor heap")
++        };
++        let srvs = heap(
++            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++            1,
++            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++        );
++        g.device
++            .CreateShaderResourceView(&output, None, srvs.GetCPUDescriptorHandleForHeapStart());
++        let rtvs = heap(
++            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
++            ROUNDS as u32,
++            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
++        );
++        let step = g.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
++        let rtv = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
++            ptr: rtvs.GetCPUDescriptorHandleForHeapStart().ptr + step * i,
++        };
++
++        g.reset();
++        let list = &g.list;
++        for (i, target) in drawn.iter().enumerate() {
++            g.device.CreateRenderTargetView(target, None, rtv(i));
++            let textures = [&colors[i], &depth, &motion, &output].map(|t| metal_tex(t).texture);
++            record_metal(list, c"metalfx_temporal", move |cmdbuf, fence| {
++                let status = client.temporal_encode(&mut TemporalEncodeParams {
++                    scaler,
++                    cmdbuf,
++                    fence,
++                    color_texture: textures[0],
++                    depth_texture: textures[1],
++                    motion_texture: textures[2],
++                    output_texture: textures[3],
++                    exposure_texture: 0,
++                    reactive_texture: 0,
++                    jitter_x: 0.0,
++                    jitter_y: 0.0,
++                    motion_scale_x: 1.0,
++                    motion_scale_y: 1.0,
++                    pre_exposure: 1.0,
++                    input_content_width: iw,
++                    input_content_height: ih,
++                    reset: 1,
++                    depth_reversed: 1,
++                });
++                assert_eq!(status, 0, "temporal_encode failed: {status:#x}");
++            });
++            let (written, read) = (
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
++            );
++            list.ResourceBarrier(&[transition(&output, written, read)]);
++            list.SetDescriptorHeaps(&[Some(srvs.clone())]);
++            list.SetGraphicsRootSignature(&root);
++            list.SetGraphicsRootDescriptorTable(0, srvs.GetGPUDescriptorHandleForHeapStart());
++            list.SetPipelineState(&pso);
++            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            list.RSSetViewports(&[D3D12_VIEWPORT {
++                Width: ow as f32,
++                Height: oh as f32,
++                MaxDepth: 1.0,
++                ..Default::default()
++            }]);
++            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
++                left: 0,
++                top: 0,
++                right: ow as i32,
++                bottom: oh as i32,
++            }]);
++            list.OMSetRenderTargets(1, Some(&rtv(i)), false, None);
++            list.DrawInstanced(3, 1, 0, 0);
++            list.ResourceBarrier(&[transition(&output, read, written)]);
++        }
++        g.execute_and_wait();
++    }
++
++    let stale: Vec<usize> = drawn
++        .iter()
++        .enumerate()
++        .map(|(i, target)| {
++            let (bytes, pitch, rows, _) = g.readback_tex(target, D3D12_RESOURCE_STATE_RENDER_TARGET);
++            assert_eq!(rows, oh);
++            (0..oh as usize)
++                .flat_map(|y| (0..ow as usize).map(move |x| y * pitch as usize + x * 8))
++                .filter(|&at| {
++                    let red = f16_bits_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
++                    (red - level(i)).abs() > 0.04
++                })
++                .count()
++        })
++        .collect();
++    client.temporal_release(scaler);
++    assert_eq!(stale, [0; ROUNDS], "pixels each draw read that were not its round's upscale");
++}
+diff --git a/crates/victory-metal/src/external.rs b/crates/victory-metal/src/external.rs
+index 0ed34e28540be9a72e421f5dabd75d5d856c3d38..f54824375e362ee4af77bcb03c3b3dac07750465 100644
+--- a/crates/victory-metal/src/external.rs
++++ b/crates/victory-metal/src/external.rs
+@@ -12,9 +12,11 @@
+ //!   The submission's encoders are ordered by one `MTLFence`, waited for at
+ //!   each encoder's start and updated at its end (resources reached through
+ //!   argument buffers are not tracked by Metal); the callback is given it
+-//!   and must do the same with every encoder it opens (a MetalFX scaler
+-//!   does both with the fence it is given), or what it reads may not be
+-//!   written yet and what comes after may read what it has not written.
++//!   and does the same with every encoder it opens, which orders those among
++//!   themselves. The DLL orders the work as a whole with an `MTLEvent`: it
++//!   starts when everything before it is done, and what comes after starts
++//!   when it is done. The fence alone does not do that for a MetalFX scaler,
++//!   which does not update it behind its last write.
+ //!   The DLL keeps the command buffer's GPU time under the work's label.
+ //!
+ //! - [`PRESENT_PACE`]: a swap chain's drawables shown no sooner than a given
+diff --git a/crates/victory-metal/src/lib.rs b/crates/victory-metal/src/lib.rs
+index 71d42b41f609c8172618617fcb82ffd3c72a7e08..13f70a404d3ec710ba8ded688100d91563ca4cb5 100644
+--- a/crates/victory-metal/src/lib.rs
++++ b/crates/victory-metal/src/lib.rs
+@@ -459,6 +459,11 @@ pub struct Winemetal {
+     pub NSObject_description: unsafe extern "C" fn(Handle) -> Handle,
+     pub NSString_getCString: unsafe extern "C" fn(Handle, *mut c_char, u64, u64) -> u32,
+     pub MTLDevice_newFence: unsafe extern "C" fn(Handle) -> Handle,
++    pub MTLDevice_newEvent: unsafe extern "C" fn(Handle) -> Handle,
++    /// `encodeSignalEvent:value:` (command buffer, event, value).
++    pub MTLCommandBuffer_encodeSignalEvent: unsafe extern "C" fn(Handle, Handle, u64),
++    /// `encodeWaitForEvent:value:` (command buffer, event, value).
++    pub MTLCommandBuffer_encodeWaitForEvent: unsafe extern "C" fn(Handle, Handle, u64),
+     /// `property::*` of a command buffer.
+     pub MTLCommandBuffer_property: unsafe extern "C" fn(Handle, u32) -> u64,
+ }
+@@ -528,6 +533,9 @@ impl Winemetal {
+             NSObject_description: export!(NSObject_description),
+             NSString_getCString: export!(NSString_getCString),
+             MTLDevice_newFence: export!(MTLDevice_newFence),
++            MTLDevice_newEvent: export!(MTLDevice_newEvent),
++            MTLCommandBuffer_encodeSignalEvent: export!(MTLCommandBuffer_encodeSignalEvent),
++            MTLCommandBuffer_encodeWaitForEvent: export!(MTLCommandBuffer_encodeWaitForEvent),
+             MTLCommandBuffer_property: export!(MTLCommandBuffer_property),
+         })
+     }

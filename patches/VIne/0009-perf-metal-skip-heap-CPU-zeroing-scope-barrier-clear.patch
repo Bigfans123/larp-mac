@@ -1,0 +1,2165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:26:52 +0800
+Subject: [PATCH 9/9] perf(metal): skip heap CPU zeroing, scope barrier clear
+ flushes, and batch RT AS encoders with vertex pre-staging
+
+---
+ crates/victory-d3d12/src/draw.rs    | 116 +++++-
+ crates/victory-d3d12/src/exec.rs    |  32 +-
+ crates/victory-d3d12/src/lib.rs     |  15 +-
+ crates/victory-d3d12/src/memheap.rs |   8 +-
+ crates/victory-d3d12/src/repeat.rs  |   2 +-
+ crates/victory-d3d12/src/rt.rs      | 621 +++++++++++++++++-----------
+ crates/victory-d3d12/src/stubs.rs   | 211 +++++++++-
+ crates/victory-d3d12/src/submit.rs  | 222 +++++++++-
+ crates/victory-metal/src/lib.rs     | 124 ++++++
+ crates/victory-metal/src/rt.rs      |   6 +
+ crates/victorymsc-unix/src/rt.rs    | 253 ++++++++++--
+ 11 files changed, 1285 insertions(+), 325 deletions(-)
+
+diff --git a/crates/victory-d3d12/src/draw.rs b/crates/victory-d3d12/src/draw.rs
+index e1ac745ddd653a61bd81357e0e0cced3aeca6317..1cb7bf671bf543bc94a462b1c2bda8b1ce002071 100644
+--- a/crates/victory-d3d12/src/draw.rs
++++ b/crates/victory-d3d12/src/draw.rs
+@@ -610,6 +610,72 @@ impl PendingState {
+         }
+     }
+ 
++    fn take_clears_for(
++        &mut self,
++        scope: &BarrierScope,
++    ) -> (Vec<PendingColor>, Vec<PendingDepth>, u64) {
++        if self.colors.is_empty() && self.depths.is_empty() {
++            return (Vec::new(), Vec::new(), 0);
++        }
++        match scope {
++            BarrierScope::All => {
++                let colors: Vec<_> = std::mem::take(&mut self.colors).into_values().collect();
++                let depths: Vec<_> = std::mem::take(&mut self.depths).into_values().collect();
++                (colors, depths, 0)
++            }
++            BarrierScope::Textures(bases) => {
++                if bases.is_empty() {
++                    let kept = (self.colors.len() + self.depths.len()) as u64;
++                    return (Vec::new(), Vec::new(), kept);
++                }
++                let mut flush_colors = Vec::new();
++                let mut flush_depths = Vec::new();
++                self.colors.retain(|&(base, _, _), c| {
++                    if bases.contains(&base) {
++                        flush_colors.push(c.clone());
++                        false
++                    } else {
++                        true
++                    }
++                });
++                self.depths.retain(|&(base, _, _), d| {
++                    if bases.contains(&base) {
++                        flush_depths.push(d.clone());
++                        false
++                    } else {
++                        true
++                    }
++                });
++                let kept = (self.colors.len() + self.depths.len()) as u64;
++                (flush_colors, flush_depths, kept)
++            }
++        }
++    }
++
++    pub(crate) fn flush_clears_for(
++        &mut self,
++        gpu: &Gpu,
++        batch: &mut Batch,
++        scope: &BarrierScope,
++    ) {
++        let (colors, depths, kept) = self.take_clears_for(scope);
++        let flushed = (colors.len() + depths.len()) as u64;
++        if flushed > 0 {
++            submit::add(submit::S::ClearsFlushedByBarrier, flushed);
++        }
++        if kept > 0 {
++            submit::add(submit::S::ClearsKeptByBarrier, kept);
++        }
++        for c in colors {
++            clear(gpu, batch, &[c.target], None, Clear::Color(c.color));
++        }
++        for d in depths {
++            if d.depth.is_some() || d.stencil.is_some() {
++                clear(gpu, batch, &[], Some(d.target), Clear::Depth(d.depth, d.stencil));
++            }
++        }
++    }
++
+     pub(crate) fn clear_discarded_target(
+         &mut self,
+         base: Handle,
+@@ -1253,7 +1319,7 @@ fn lookahead_pass_end(
+                         | Cmd::Indirect { .. } => Some(true),
+                         Cmd::Targets { .. }
+                         | Cmd::Dispatch(_)
+-                        | Cmd::Barrier { aliasing: true }
++                        | Cmd::Barrier { aliasing: true, .. }
+                         | Cmd::Resolve(_)
+                         | Cmd::BeginRenderPass { .. } => Some(false),
+                         _ => None,
+@@ -1268,7 +1334,7 @@ fn lookahead_pass_end(
+                     break;
+                 }
+             }
+-            Cmd::Barrier { aliasing } => {
++            Cmd::Barrier { aliasing, .. } => {
+                 if *aliasing {
+                     break;
+                 }
+@@ -3702,4 +3768,50 @@ mod tests {
+         assert_eq!(info.render_target_array_length, 4);
+         assert_eq!((info.depth.texture, info.depth.slice), (0x3000, 2));
+     }
++
++    #[test]
++    fn selective_barrier_flush_keeps_unrelated_deferred_clears() {
++        let mut p = PendingState::default();
++        p.colors.insert(
++            (0x1000, 0, 0),
++            PendingColor {
++                target: target(0x1000, 1, 115),
++                color: [1.0, 0.0, 0.0, 1.0],
++            },
++        );
++        p.colors.insert(
++            (0x2000, 0, 0),
++            PendingColor {
++                target: target(0x2000, 1, 115),
++                color: [0.0, 1.0, 0.0, 1.0],
++            },
++        );
++        p.depths.insert(
++            (0x3000, 0, 0),
++            PendingDepth {
++                target: target(0x3000, 1, formats::DEPTH32_STENCIL8),
++                depth: Some(1.0),
++                stencil: None,
++            },
++        );
++
++        // Pure buffer barrier flushes nothing and keeps all 3 pending clears.
++        let (fc, fd, kept) = p.take_clears_for(&BarrierScope::Textures(Vec::new()));
++        assert!(fc.is_empty() && fd.is_empty());
++        assert_eq!(kept, 3);
++
++        // Barrier naming only texture 0x1000 flushes 0x1000 and keeps 0x2000 + 0x3000.
++        let (fc, fd, kept) = p.take_clears_for(&BarrierScope::Textures(vec![0x1000]));
++        assert_eq!(fc.len(), 1);
++        assert_eq!(fc[0].target.texture, 0x1000);
++        assert!(fd.is_empty());
++        assert_eq!(kept, 2);
++
++        // Barrier with BarrierScope::All flushes the remaining 2 clears.
++        let (fc, fd, kept) = p.take_clears_for(&BarrierScope::All);
++        assert_eq!(fc.len(), 1);
++        assert_eq!(fd.len(), 1);
++        assert_eq!(kept, 0);
++        assert!(p.colors.is_empty() && p.depths.is_empty());
++    }
+ }
+diff --git a/crates/victory-d3d12/src/exec.rs b/crates/victory-d3d12/src/exec.rs
+index 88ceff9a820e9a6da57075850447a941272c0cbf..9519c23b669e6c4a3db98affdf15291ad9517fee 100644
+--- a/crates/victory-d3d12/src/exec.rs
++++ b/crates/victory-d3d12/src/exec.rs
+@@ -316,7 +316,7 @@ fn describe(cmd: &Cmd) -> String {
+         Cmd::DispatchMesh(g) => format!("dispatch mesh {g:?}"),
+         Cmd::Indirect { max, offset, .. } => format!("indirect max {max} at {offset:#x}"),
+         Cmd::ClearUav { va, len, words, .. } => format!("clear uav {va:#x} {len:#x} {words:x?}"),
+-        Cmd::Barrier { aliasing } => {
++        Cmd::Barrier { aliasing, .. } => {
+             if *aliasing {
+                 "barrier (aliasing)".into()
+             } else {
+@@ -454,9 +454,13 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+         prepare_queries(batch, s, cmds);
+     }
+     let mut scanned = 0;
++    let mut skip_rt_until = 0usize;
+     // A row of heap translations since its last barrier (`heaps::encode`).
+     let mut translations = Vec::new();
+     for (at, cmd) in cmds.iter().enumerate() {
++        if at < skip_rt_until {
++            continue;
++        }
+         if has_geometry
+             && at >= scanned
+             && matches!(
+@@ -906,8 +910,8 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+                     }
+                 }
+             }
+-            Cmd::Barrier { aliasing } => {
+-                s.pending.flush_clears(gpu, batch);
++            Cmd::Barrier { aliasing, scope } => {
++                s.pending.flush_clears_for(gpu, batch, scope);
+                 s.barrier = true;
+                 batch.barrier(*aliasing);
+             }
+@@ -1136,6 +1140,28 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+             }
+             Cmd::BuildRt(cmd) => {
+                 s.pending.flush_clears(gpu, batch);
++                if !cmd.top {
++                    let mut end = at + 1;
++                    while end < cmds.len() {
++                        if matches!(&cmds[end], Cmd::BuildRt(next) if !next.top) {
++                            end += 1;
++                        } else {
++                            break;
++                        }
++                    }
++                    if end - at >= 2 {
++                        let batch_cmds: Vec<&rt::BuildCmd> = cmds[at..end]
++                            .iter()
++                            .filter_map(|c| match c {
++                                Cmd::BuildRt(b) => Some(b.as_ref()),
++                                _ => None,
++                            })
++                            .collect();
++                        rt::exec_build_blas_batch(batch, &batch_cmds);
++                        skip_rt_until = end;
++                        continue;
++                    }
++                }
+                 rt::exec_build(batch, cmd);
+             }
+             Cmd::CopyRt { dst, src, compact } => {
+diff --git a/crates/victory-d3d12/src/lib.rs b/crates/victory-d3d12/src/lib.rs
+index 1951d53f027d6cc9ec3b1933ac752f4ad54c10d4..45078f008e44725839ee9e06a6d65b8d0ed977a3 100644
+--- a/crates/victory-d3d12/src/lib.rs
++++ b/crates/victory-d3d12/src/lib.rs
+@@ -346,6 +346,17 @@ pub struct Allocator {
+     pub(crate) device: ID3D12Device2,
+ }
+ 
++/// Which deferred RTV/DSV clears a [`Cmd::Barrier`] must materialize before
++/// ordering encoders.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) enum BarrierScope {
++    /// Flush every pending deferred clear (global, aliasing, UAV, or unknown target).
++    All,
++    /// Only flush pending clears matching these base Metal texture handles
++    /// (empty for pure buffer barriers, which never alias RTV/DSV textures).
++    Textures(Vec<Handle>),
++}
++
+ /// One recorded command.
+ #[derive(Clone)]
+ pub(crate) enum Cmd {
+@@ -477,9 +488,11 @@ pub(crate) enum Cmd {
+         dst_size: [u32; 3],
+     },
+     /// Resource barriers; `aliasing` where one of them is an aliasing
+-    /// barrier (two resources in the same memory).
++    /// barrier (two resources in the same memory), and `scope` identifies which
++    /// deferred RTV/DSV clears must materialize before the barrier.
+     Barrier {
+         aliasing: bool,
++        scope: BarrierScope,
+     },
+     /// `DiscardResource`: subresources `first_sub..first_sub + num_sub` may
+     /// use `LOAD_DONT_CARE` when next bound in a render pass.
+diff --git a/crates/victory-d3d12/src/memheap.rs b/crates/victory-d3d12/src/memheap.rs
+index 583dd0a292557d0ac11a714b5bc8c195a9881c76..2663df406c823eaa858f5fc045678a5f69719af7 100644
+--- a/crates/victory-d3d12/src/memheap.rs
++++ b/crates/victory-d3d12/src/memheap.rs
+@@ -273,8 +273,12 @@ pub(crate) fn create(
+         .wm
+         .new_buffer(gpu.device, len as u64, victory_metal::STORAGE_SHARED)
+         .ok_or(windows_core::Error::from(E_OUTOFMEMORY))?;
+-    // SAFETY: newly allocated shared buffer of `len` bytes.
+-    unsafe { std::ptr::write_bytes(cpu, 0, len) };
++    // Metal's newly allocated buffers are zero-filled (`recycle`); only touch
++    // every page from the CPU when explicitly forced via `VICTORY_D3D12_CPU_ZERO=1`.
++    if crate::recycle::cpu_zero() {
++        // SAFETY: newly allocated shared buffer of `len` bytes.
++        unsafe { std::ptr::write_bytes(cpu, 0, len) };
++    }
+     let cpu_addr = cpu as usize;
+     BUFFERS
+         .lock()
+diff --git a/crates/victory-d3d12/src/repeat.rs b/crates/victory-d3d12/src/repeat.rs
+index 1d0c99f5bf72796861e1911117030847af82b730..8e7485cc8be2193c3301bd59e3a70bf9a3de7c91 100644
+--- a/crates/victory-d3d12/src/repeat.rs
++++ b/crates/victory-d3d12/src/repeat.rs
+@@ -425,7 +425,7 @@ fn hashes(cmd: &Cmd) -> (usize, u64, u64) {
+             }
+             8
+         }
+-        Cmd::Barrier { aliasing } => {
++        Cmd::Barrier { aliasing, .. } => {
+             both(&mut whole, &mut shape, 26 | u64::from(*aliasing) << 8);
+             10
+         }
+diff --git a/crates/victory-d3d12/src/rt.rs b/crates/victory-d3d12/src/rt.rs
+index 2dcf5158976b853f713fa855fe3ed76bdb64c76a..9957a56458343cea7b80e7906f0cc2ccd47eb7e1 100644
+--- a/crates/victory-d3d12/src/rt.rs
++++ b/crates/victory-d3d12/src/rt.rs
+@@ -772,6 +772,15 @@ fn log_error(context: &str, err: &str) {
+     }
+ }
+ 
++/// Flushes deferred D3D12 postbuild compacted-size writes (`256`) gathered
++/// while an `Open::Accel` encoder batched consecutive BLAS builds.
++/// Never locks `STATE` (safe to call from `Batch::end_encoder`).
++pub(crate) fn flush_deferred_postbuild(batch: &mut Batch, writes: &[(u64, u32)]) {
++    for &(dst_va, count) in writes {
++        dispatch_write_u64(batch, dst_va, D3D12_AS_SIZE, count);
++    }
++}
++
+ /// Dispatches `rt_write_u64` on the GPU timeline to write `count` copies of `value`
+ /// into `dst_va` (e.g. D3D12 postbuild compacted sizes).
+ fn dispatch_write_u64(batch: &mut Batch, dst_va: u64, value: u64, count: u32) {
+@@ -911,10 +920,24 @@ pub(crate) fn exec_build(batch: &mut Batch, cmd: &BuildCmd) {
+     if cmd.top {
+         exec_build_tlas(batch, gpu, msc, cmd);
+     } else {
+-        exec_build_blas(batch, gpu, msc, cmd);
++        exec_build_blas_batch_inner(batch, gpu, msc, &[cmd]);
+     }
+ }
+ 
++/// Executes a consecutive run of non-TLAS BLAS builds into `batch`, pre-staging
++/// all misaligned vertex buffers in one blit encoder before building all BLASes
++/// in one batched `MTLAccelerationStructureCommandEncoder`.
++pub(crate) fn exec_build_blas_batch(batch: &mut Batch, cmds: &[&BuildCmd]) {
++    if !enabled() || cmds.is_empty() {
++        return;
++    }
++    let gpu = batch.gpu;
++    let Some(msc) = gpu.msc else {
++        return;
++    };
++    exec_build_blas_batch_inner(batch, gpu, msc, cmds);
++}
++
+ /// Metal requires the offset to be a multiple of both the vertex stride and four.
+ fn staged_vertex_range(
+     cursor: u64,
+@@ -935,134 +958,190 @@ fn staged_vertex_range(
+     (len <= available).then_some(start..start.checked_add(len)?)
+ }
+ 
+-fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+-    let mut guard = rt_state();
+-    let s: &mut RtState = &mut guard;
+-    let Some(dummy_buf) = s.ensure_dummy_buf(gpu) else {
+-        log_error("build_blas", "failed to allocate dummy buffer");
+-        return;
+-    };
++/// Upper bound on vertex staging bytes accumulated in a single sub-batch so
++/// `RtState::staging_buf` stays compact on 16 GiB unified memory hosts.
++const MAX_STAGE_BATCH_BYTES: u64 = 16 << 20;
+ 
+-    // Pass 1: resolve every geometry's buffers and collect any misaligned vertex slices
+-    // that need blit staging (Metal requires `vertexBufferOffset % vertexStride == 0` and `% 4 == 0`).
++fn exec_build_blas_batch_inner(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmds: &[&BuildCmd]) {
++    let mut start = 0usize;
++    while start < cmds.len() {
++        let consumed = exec_build_blas_chunk(batch, gpu, msc, &cmds[start..]);
++        start += consumed.max(1);
++    }
++}
++
++fn exec_build_blas_chunk(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmds: &[&BuildCmd]) -> usize {
+     struct StageCopy {
++        item_idx: usize,
+         geom_idx: usize,
+         src_buf: Handle,
+         src_off: u64,
+         dst_off: u64,
+         len: u64,
+     }
+-    let mut mtl_geoms = Vec::with_capacity(cmd.geoms.len());
+-    let mut geom_sig = Vec::with_capacity(cmd.geoms.len());
++    struct PreparedBlas<'a> {
++        cmd: &'a BuildCmd,
++        mtl_geoms: Vec<RtGeometryDesc>,
++        geom_sig: Vec<u32>,
++        total_tris: u64,
++    }
++
++    let mut guard = rt_state();
++    let s: &mut RtState = &mut guard;
++    let Some(dummy_buf) = s.ensure_dummy_buf(gpu) else {
++        log_error("build_blas", "failed to allocate dummy buffer");
++        return cmds.len();
++    };
++
++    // Pass 1: resolve every geometry across consecutive BLASes and collect all
++    // misaligned vertex slices onto one shared staging cursor so they blit in ONE encoder.
++    let mut items = Vec::<PreparedBlas<'_>>::with_capacity(cmds.len());
+     let mut stages = Vec::<StageCopy>::new();
+     let mut stage_cursor = 0u64;
+-    let mut total_tris = 0u64;
++    let mut consumed = 0usize;
+ 
+-    for (idx, g) in cmd.geoms.iter().enumerate() {
+-        let (mtl_vfmt, elem_bytes) = if g.vertex_count == 0 && g.vertex_format == DXGI_FORMAT_UNKNOWN {
+-            (30u32, 12u64) // Float3 placeholder for 0-tri geometry
+-        } else {
+-            let Some(v) = dxgi_to_mtl_vertex_format(g.vertex_format) else {
+-                log_error(
+-                    "build_blas",
+-                    &format!("unsupported vertex format {:?}", g.vertex_format),
+-                );
+-                return;
+-            };
+-            v
+-        };
+-        let stride = if g.vertex_stride != 0 {
+-            g.vertex_stride
+-        } else {
+-            elem_bytes
+-        };
+-        let (index_buf, index_off, index_type, tri_count) = if g.index_count > 0
+-            && g.index_format != DXGI_FORMAT_UNKNOWN
+-        {
+-            let itype = match g.index_format {
+-                DXGI_FORMAT_R16_UINT => 0u32,
+-                DXGI_FORMAT_R32_UINT => 1u32,
+-                other => {
+-                    log_error("build_blas", &format!("unsupported index format {other:?}"));
+-                    return;
+-                }
+-            };
+-            if let Some((ib, ioff)) = (g.index_va != 0).then(|| buffer_span(g.index_va)).flatten() {
+-                (ib, ioff, itype, g.index_count / 3)
++    'outer: for cmd in cmds {
++        if consumed > 0 && stage_cursor >= MAX_STAGE_BATCH_BYTES {
++            break;
++        }
++        consumed += 1;
++        let item_idx = items.len();
++        let saved_stage_len = stages.len();
++        let saved_cursor = stage_cursor;
++        let mut mtl_geoms = Vec::with_capacity(cmd.geoms.len());
++        let mut geom_sig = Vec::with_capacity(cmd.geoms.len());
++        let mut total_tris = 0u64;
++
++        for (idx, g) in cmd.geoms.iter().enumerate() {
++            let (mtl_vfmt, elem_bytes) =
++                if g.vertex_count == 0 && g.vertex_format == DXGI_FORMAT_UNKNOWN {
++                    (30u32, 12u64) // Float3 placeholder for 0-tri geometry
++                } else {
++                    let Some(v) = dxgi_to_mtl_vertex_format(g.vertex_format) else {
++                        log_error(
++                            "build_blas",
++                            &format!("unsupported vertex format {:?}", g.vertex_format),
++                        );
++                        stages.truncate(saved_stage_len);
++                        stage_cursor = saved_cursor;
++                        continue 'outer;
++                    };
++                    v
++                };
++            let stride = if g.vertex_stride != 0 {
++                g.vertex_stride
+             } else {
+-                (0, 0, itype, 0)
+-            }
+-        } else {
+-            (0, 0, 0, g.vertex_count / 3)
+-        };
+-
+-        let (vbuf, voff) = if g.vertex_va != 0 && tri_count > 0 {
+-            if let Some((vb, vo, vlen)) = buffer_span_len(g.vertex_va) {
+-                if stride > 0 && (vo % stride != 0 || vo % 4 != 0) {
+-                    let Some(range) = staged_vertex_range(
+-                        stage_cursor,
+-                        vlen - vo,
+-                        g.vertex_count,
+-                        stride,
+-                        elem_bytes,
+-                    ) else {
+-                        log_error("build_blas", "invalid vertex staging range");
+-                        return;
++                elem_bytes
++            };
++            let (index_buf, index_off, index_type, tri_count) =
++                if g.index_count > 0 && g.index_format != DXGI_FORMAT_UNKNOWN {
++                    let itype = match g.index_format {
++                        DXGI_FORMAT_R16_UINT => 0u32,
++                        DXGI_FORMAT_R32_UINT => 1u32,
++                        other => {
++                            log_error("build_blas", &format!("unsupported index format {other:?}"));
++                            stages.truncate(saved_stage_len);
++                            stage_cursor = saved_cursor;
++                            continue 'outer;
++                        }
+                     };
+-                    let dst_off = range.start;
+-                    stage_cursor = range.end;
+-                    stages.push(StageCopy {
+-                        geom_idx: idx,
+-                        src_buf: vb,
+-                        src_off: vo,
+-                        dst_off,
+-                        len: range.end - dst_off,
+-                    });
+-                    (0, dst_off) // patched to `staging_buf` once allocated below
++                    if let Some((ib, ioff)) =
++                        (g.index_va != 0).then(|| buffer_span(g.index_va)).flatten()
++                    {
++                        (ib, ioff, itype, g.index_count / 3)
++                    } else {
++                        (0, 0, itype, 0)
++                    }
++                } else {
++                    (0, 0, 0, g.vertex_count / 3)
++                };
++
++            let (vbuf, voff) = if g.vertex_va != 0 && tri_count > 0 {
++                if let Some((vb, vo, vlen)) = buffer_span_len(g.vertex_va) {
++                    if stride > 0 && (vo % stride != 0 || vo % 4 != 0) {
++                        let Some(range) = staged_vertex_range(
++                            stage_cursor,
++                            vlen - vo,
++                            g.vertex_count,
++                            stride,
++                            elem_bytes,
++                        ) else {
++                            log_error("build_blas", "invalid vertex staging range");
++                            stages.truncate(saved_stage_len);
++                            stage_cursor = saved_cursor;
++                            continue 'outer;
++                        };
++                        let dst_off = range.start;
++                        stage_cursor = range.end;
++                        stages.push(StageCopy {
++                            item_idx,
++                            geom_idx: idx,
++                            src_buf: vb,
++                            src_off: vo,
++                            dst_off,
++                            len: range.end - dst_off,
++                        });
++                        (0, dst_off) // patched to `staging_buf` once allocated below
++                    } else {
++                        (vb, vo)
++                    }
+                 } else {
+-                    (vb, vo)
++                    (dummy_buf, 0)
+                 }
+             } else {
+                 (dummy_buf, 0)
+-            }
+-        } else {
+-            (dummy_buf, 0)
+-        };
++            };
+ 
+-        let (tbuf, toff) = if g.transform_va != 0 && tri_count > 0 {
+-            buffer_span(g.transform_va).unwrap_or((0, 0))
+-        } else {
+-            (0, 0)
+-        };
++            let (tbuf, toff) = if g.transform_va != 0 && tri_count > 0 {
++                buffer_span(g.transform_va).unwrap_or((0, 0))
++            } else {
++                (0, 0)
++            };
++
++            total_tris += u64::from(tri_count);
++            geom_sig.push(tri_count);
++            mtl_geoms.push(RtGeometryDesc {
++                vertex_buffer: vbuf,
++                vertex_buffer_offset: voff,
++                vertex_stride: stride,
++                index_buffer: if tri_count > 0 { index_buf } else { 0 },
++                index_buffer_offset: if tri_count > 0 { index_off } else { 0 },
++                transform_buffer: tbuf,
++                transform_buffer_offset: toff,
++                triangle_count: tri_count,
++                vertex_format: mtl_vfmt,
++                index_type,
++                flags: g.flags,
++            });
++        }
+ 
+-        total_tris += u64::from(tri_count);
+-        geom_sig.push(tri_count);
+-        mtl_geoms.push(RtGeometryDesc {
+-            vertex_buffer: vbuf,
+-            vertex_buffer_offset: voff,
+-            vertex_stride: stride,
+-            index_buffer: if tri_count > 0 { index_buf } else { 0 },
+-            index_buffer_offset: if tri_count > 0 { index_off } else { 0 },
+-            transform_buffer: tbuf,
+-            transform_buffer_offset: toff,
+-            triangle_count: tri_count,
+-            vertex_format: mtl_vfmt,
+-            index_type,
+-            flags: g.flags,
++        items.push(PreparedBlas {
++            cmd,
++            mtl_geoms,
++            geom_sig,
++            total_tris,
+         });
+     }
+ 
+-    // Stage any misaligned vertex buffers into `staging_buf` before building the BLAS.
++    if items.is_empty() {
++        return consumed;
++    }
++
++    // Pass 2: stage ALL misaligned vertex buffers for this chunk in ONE blit encoder.
+     if !stages.is_empty() {
++        if s.staging_buf != 0 && s.staging_cap < stage_cursor {
++            batch.end();
++        }
+         let Some(sbuf) =
+             RtState::ensure_private_buf(gpu, &mut s.staging_buf, &mut s.staging_cap, stage_cursor)
+         else {
+             log_error("build_blas", "failed to allocate vertex staging buffer");
+-            return;
++            return consumed;
+         };
+         for st in &stages {
+-            mtl_geoms[st.geom_idx].vertex_buffer = sbuf;
+-            mtl_geoms[st.geom_idx].vertex_buffer_offset = st.dst_off;
++            let g = &mut items[st.item_idx].mtl_geoms[st.geom_idx];
++            g.vertex_buffer = sbuf;
++            g.vertex_buffer_offset = st.dst_off;
+             batch.copy(
+                 CmdCopyBuffer {
+                     base: CmdBase::new(blit::COPY_BUFFER_TO_BUFFER),
+@@ -1080,157 +1159,175 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+         STAT_STAGED_MISALIGNED.fetch_add(stages.len() as u64, Ordering::Relaxed);
+     }
+ 
+-    let usage = d3d12_flags_to_mtl_usage(cmd.flags, total_tris > 1_000_000);
+-    // SAFETY: `gpu.device` is live and `mtl_geoms` is valid.
+-    let sizes = match unsafe { msc.rt_prebuild_sizes(gpu.device, false, usage, &mtl_geoms, 0) } {
+-        Ok(sz) => sz,
+-        Err(e) => {
+-            log_error("prebuild_blas", &e);
+-            return;
++    // Pass 3: encode all BLAS builds in this chunk into a shared `Open::Accel`
++    // encoder with disjoint 256-byte scratch slices and deferred postbuild writes.
++    let mut immediate_postbuilds = Vec::<u64>::new();
++    for item in items {
++        let cmd = item.cmd;
++        let usage = d3d12_flags_to_mtl_usage(cmd.flags, item.total_tris > 1_000_000);
++        // SAFETY: `gpu.device` is live and `mtl_geoms` is valid.
++        let sizes =
++            match unsafe { msc.rt_prebuild_sizes(gpu.device, false, usage, &item.mtl_geoms, 0) } {
++                Ok(sz) => sz,
++                Err(e) => {
++                    log_error("prebuild_blas", &e);
++                    continue;
++                }
++            };
++
++        let want_refit = (cmd.flags & 0x20) != 0 && cmd.source_va != 0;
++        let refit_src = if want_refit {
++            s.as_map
++                .get(&cmd.source_va)
++                .filter(|e| !e.top && (e.usage & USAGE_REFIT) != 0 && e.geom_sig == item.geom_sig)
++                .map(|e| e.mtl_as)
++        } else {
++            None
++        };
++
++        let need_scratch = if refit_src.is_some() {
++            sizes.refit_scratch
++        } else {
++            sizes.build_scratch
+         }
+-    };
++        .max(256)
++        .next_multiple_of(256);
++        let target_scratch = need_scratch.max(4 << 20);
++        if s.scratch_buf != 0 && s.scratch_cap < target_scratch {
++            batch.end();
++        }
++        let Some(scratch_buf) =
++            RtState::ensure_private_buf(gpu, &mut s.scratch_buf, &mut s.scratch_cap, target_scratch)
++        else {
++            log_error("build_blas", "failed to allocate RT scratch buffer");
++            continue;
++        };
+ 
+-    // Check refit eligibility (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE = 0x20`).
+-    let want_refit = (cmd.flags & 0x20) != 0 && cmd.source_va != 0;
+-    let refit_src = if want_refit {
+-        s.as_map
+-            .get(&cmd.source_va)
+-            .filter(|e| !e.top && (e.usage & USAGE_REFIT) != 0 && e.geom_sig == geom_sig)
+-            .map(|e| e.mtl_as)
+-    } else {
+-        None
+-    };
++        let can_reuse = s.as_map.get(&cmd.dest_va).is_some_and(|e| {
++            !e.top
++                && e.alloc_size >= sizes.as_size
++                && (refit_src.is_some()
++                    || e.alloc_size <= sizes.as_size.saturating_mul(2).max(4096))
++        });
++        let (dest_as, dest_rid, dest_alloc, reused) = if can_reuse {
++            let e = s.as_map.get(&cmd.dest_va).expect("checked above");
++            (e.mtl_as, e.resource_id, e.alloc_size, true)
++        } else {
++            // SAFETY: `gpu.device` is live.
++            match unsafe { msc.rt_create_as(gpu.device, sizes.as_size) } {
++                Ok((h, actual, rid)) => {
++                    residency::add_rt(h);
++                    (h, rid, actual, false)
++                }
++                Err(e) => {
++                    log_error("create_blas", &e);
++                    continue;
++                }
++            }
++        };
+ 
+-    let need_scratch = if refit_src.is_some() {
+-        sizes.refit_scratch
+-    } else {
+-        sizes.build_scratch
+-    }
+-    .max(256);
+-    let Some(scratch_buf) =
+-        RtState::ensure_private_buf(gpu, &mut s.scratch_buf, &mut s.scratch_cap, need_scratch)
+-    else {
+-        log_error("build_blas", "failed to allocate RT scratch buffer");
+-        return;
+-    };
++        let want_compact_slot = !cmd.postbuild_compacted_vas.is_empty() || (cmd.flags & 0x02) != 0;
++        let existing_slot = reused
++            .then(|| s.as_map.get(&cmd.dest_va).and_then(|e| e.compacted_slot))
++            .flatten();
++        let (compacted_slot, post_buf, post_off) = if want_compact_slot || existing_slot.is_some() {
++            s.compacted_output(gpu, existing_slot)
++                .map_or((None, 0, 0), |(slot, b, off)| (Some(slot), b, off))
++        } else {
++            (None, 0, 0)
++        };
+ 
+-    // Reuse existing BLAS at `dest_va` when refitting in place (or rebuilding in place with
+-    // matching/adequate capacity) to preserve `MTLResourceID` and avoid residency churn.
+-    let can_reuse = s.as_map.get(&cmd.dest_va).is_some_and(|e| {
+-        !e.top
+-            && e.alloc_size >= sizes.as_size
+-            && (refit_src.is_some() || e.alloc_size <= sizes.as_size.saturating_mul(2).max(4096))
+-    });
+-    let (dest_as, dest_rid, dest_alloc, reused) = if can_reuse {
+-        let e = s.as_map.get(&cmd.dest_va).expect("checked above");
+-        (e.mtl_as, e.resource_id, e.alloc_size, true)
+-    } else {
+-        // SAFETY: `gpu.device` is live.
+-        match unsafe { msc.rt_create_as(gpu.device, sizes.as_size) } {
+-            Ok((h, actual, rid)) => {
+-                residency::add_rt(h);
+-                (h, rid, actual, false)
++        let source_as = refit_src.unwrap_or(0);
++        let build_res = batch
++            .accel_encoder(
++                if source_as != 0 {
++                    "refit BLAS"
++                } else {
++                    "build BLAS"
++                },
++                source_as,
++                dest_as,
++                scratch_buf,
++                s.scratch_cap,
++                need_scratch,
++            )
++            .and_then(|(encoder, scratch_offset)| {
++                // SAFETY: `encoder` is a retained open AS encoder and all handles are live/resident.
++                unsafe {
++                    msc.rt_build_blas_in_encoder(
++                        encoder,
++                        dest_as,
++                        source_as,
++                        usage,
++                        &item.mtl_geoms,
++                        scratch_buf,
++                        scratch_offset,
++                        post_buf,
++                        post_off,
++                    )
++                }
++            });
++        if let Err(err) = build_res {
++            log_error("rt_build_blas", &err);
++            if !reused {
++                residency::release_rt(gpu, dest_as, dest_alloc);
+             }
+-            Err(e) => {
+-                log_error("create_blas", &e);
+-                return;
++            if existing_slot.is_none() {
++                s.free_compacted_slot(compacted_slot);
+             }
++            continue;
+         }
+-    };
+-
+-    // Compacted size slot: allocate whenever caller requested postbuild info or `ALLOW_COMPACTION (0x2)`.
+-    let want_compact_slot = !cmd.postbuild_compacted_vas.is_empty() || (cmd.flags & 0x02) != 0;
+-    let existing_slot = reused
+-        .then(|| s.as_map.get(&cmd.dest_va).and_then(|e| e.compacted_slot))
+-        .flatten();
+-    let (compacted_slot, post_buf, post_off) = if want_compact_slot || existing_slot.is_some() {
+-        s.compacted_output(gpu, existing_slot)
+-            .map_or((None, 0, 0), |(slot, b, off)| (Some(slot), b, off))
+-    } else {
+-        (None, 0, 0)
+-    };
+ 
+-    let source_as = refit_src.unwrap_or(0);
+-    let build_res = std::cell::Cell::new(None::<String>);
+-    batch.rt_run(
+-        if source_as != 0 {
+-            "refit BLAS"
++        if reused {
++            if let Some(e) = s.as_map.get_mut(&cmd.dest_va) {
++                e.usage = usage;
++                e.geom_sig = item.geom_sig;
++                e.compacted_slot = compacted_slot;
++            }
+         } else {
+-            "build BLAS"
+-        },
+-        |cmdbuf, fence| {
+-            // SAFETY: all handles are live/resident and `cmdbuf` has no open encoder.
+-            if let Err(e) = unsafe {
+-                msc.rt_build_blas(
+-                    cmdbuf,
+-                    fence,
+-                    dest_as,
+-                    source_as,
++            if let Some(old) = s.as_map.insert(
++                cmd.dest_va,
++                AccelEntry {
++                    mtl_as: dest_as,
++                    resource_id: dest_rid,
++                    alloc_size: dest_alloc,
+                     usage,
+-                    &mtl_geoms,
+-                    scratch_buf,
+-                    0,
+-                    post_buf,
+-                    post_off,
+-                )
+-            } {
+-                build_res.set(Some(e));
++                    top: false,
++                    epoch: s.tlas_epoch + 1,
++                    geom_sig: item.geom_sig,
++                    compacted_slot,
++                    contrib_buf: 0,
++                    contrib_gpu: 0,
++                    contrib_cap: 0,
++                },
++            ) {
++                s.retire_entry(gpu, old);
+             }
+-        },
+-    );
+-    if let Some(err) = build_res.into_inner() {
+-        log_error("rt_build_blas", &err);
+-        if !reused {
+-            residency::release_rt(gpu, dest_as, dest_alloc);
++            s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
++            LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
+         }
+-        if existing_slot.is_none() {
+-            s.free_compacted_slot(compacted_slot);
+-        }
+-        return;
+-    }
+ 
+-    if reused {
+-        if let Some(e) = s.as_map.get_mut(&cmd.dest_va) {
+-            e.usage = usage;
+-            e.geom_sig = geom_sig;
+-            e.compacted_slot = compacted_slot;
++        if source_as != 0 {
++            STAT_BLAS_REFITS.fetch_add(1, Ordering::Relaxed);
++        } else {
++            STAT_BLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
+         }
+-    } else {
+-        if let Some(old) = s.as_map.insert(
+-            cmd.dest_va,
+-            AccelEntry {
+-                mtl_as: dest_as,
+-                resource_id: dest_rid,
+-                alloc_size: dest_alloc,
+-                usage,
+-                top: false,
+-                epoch: s.tlas_epoch + 1,
+-                geom_sig,
+-                compacted_slot,
+-                contrib_buf: 0,
+-                contrib_gpu: 0,
+-                contrib_cap: 0,
+-            },
+-        ) {
+-            s.retire_entry(gpu, old);
++
++        for &post_va in &cmd.postbuild_compacted_vas {
++            if !batch.defer_accel_postbuild(post_va, 1) {
++                immediate_postbuilds.push(post_va);
++            }
+         }
+-        s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
+-        LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
++        batch.finish_accel_op();
+     }
+ 
+-    if source_as != 0 {
+-        STAT_BLAS_REFITS.fetch_add(1, Ordering::Relaxed);
+-    } else {
+-        STAT_BLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
+-    }
+     s.maybe_log_stats();
+     drop(guard);
+ 
+-    // Write D3D12 postbuild compacted size (`256`) on the GPU timeline strictly AFTER
+-    // `OP_BUILD_BLAS` wrote the real Metal compacted byte size to `compacted_slot`.
+-    for &post_va in &cmd.postbuild_compacted_vas {
++    for post_va in immediate_postbuilds {
+         dispatch_write_u64(batch, post_va, D3D12_AS_SIZE, 1);
+     }
++    consumed
+ }
+ 
+ fn encode_instances(
+@@ -1402,11 +1499,15 @@ fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+             }
+         };
+ 
++    let need_tlas_scratch = sizes.build_scratch.max(256).next_multiple_of(256);
++    if s.scratch_buf != 0 && s.scratch_cap < need_tlas_scratch {
++        batch.end();
++    }
+     let Some(scratch_buf) = RtState::ensure_private_buf(
+         gpu,
+         &mut s.scratch_buf,
+         &mut s.scratch_cap,
+-        sizes.build_scratch.max(256),
++        need_tlas_scratch,
+     ) else {
+         log_error("build_tlas", "failed to allocate TLAS scratch buffer");
+         return;
+@@ -1625,17 +1726,34 @@ pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bo
+     };
+     residency::add_rt(dst_as);
+ 
+-    let copy_res = std::cell::Cell::new(None::<String>);
+-    batch.rt_run(
+-        if compact { "compact AS" } else { "clone AS" },
+-        |cmdbuf, fence| {
+-            // SAFETY: all handles are live/resident and `cmdbuf` has no open encoder.
+-            if let Err(e) = unsafe { msc.rt_copy_as(cmdbuf, fence, dst_as, src_as, compact) } {
+-                copy_res.set(Some(e));
+-            }
+-        },
+-    );
+-    if let Some(err) = copy_res.into_inner() {
++    let copy_res = if !src_top {
++        batch
++            .accel_encoder(
++                if compact { "compact AS" } else { "clone AS" },
++                src_as,
++                dst_as,
++                0,
++                0,
++                0,
++            )
++            .and_then(|(encoder, _)| {
++                // SAFETY: `encoder` is a retained open AS encoder and handles are live/resident.
++                unsafe { msc.rt_copy_as_in_encoder(encoder, dst_as, src_as, compact) }
++            })
++    } else {
++        let cell = std::cell::Cell::new(Ok(()));
++        batch.rt_run(
++            if compact { "compact AS" } else { "clone AS" },
++            |cmdbuf, fence| {
++                // SAFETY: all handles are live/resident and `cmdbuf` has no open encoder.
++                if let Err(e) = unsafe { msc.rt_copy_as(cmdbuf, fence, dst_as, src_as, compact) } {
++                    cell.set(Err(e));
++                }
++            },
++        );
++        cell.into_inner()
++    };
++    if let Err(err) = copy_res {
+         log_error("rt_copy_as", &err);
+         residency::release_rt(gpu, dst_as, dst_alloc);
+         return;
+@@ -1719,6 +1837,8 @@ pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bo
+ 
+     if src_top {
+         dispatch_write_header(batch, dst_va, dst_rid, dst_contrib_gpu);
++    } else {
++        batch.finish_accel_op();
+     }
+ }
+ 
+@@ -1755,16 +1875,15 @@ pub(crate) fn exec_emit_postbuild(
+             let Some((slot, post_buf, post_off)) = s.compacted_output(gpu, existing_slot) else {
+                 continue;
+             };
+-            let emit_res = std::cell::Cell::new(None::<String>);
+-            batch.rt_run("write compacted size", |cmdbuf, fence| {
+-                // SAFETY: all handles are live/resident and `cmdbuf` has no open encoder.
+-                if let Err(e) = unsafe {
+-                    msc.rt_write_compacted_size(cmdbuf, fence, src_as, post_buf, post_off)
+-                } {
+-                    emit_res.set(Some(e));
+-                }
+-            });
+-            if let Some(err) = emit_res.into_inner() {
++            let emit_res = batch
++                .accel_encoder("write compacted size", src_as, 0, 0, 0, 0)
++                .and_then(|(encoder, _)| {
++                    // SAFETY: `encoder` is a retained open AS encoder and handles are live/resident.
++                    unsafe {
++                        msc.rt_write_compacted_size_in_encoder(encoder, src_as, post_buf, post_off)
++                    }
++                });
++            if let Err(err) = emit_res {
+                 log_error("rt_write_compacted_size", &err);
+                 if existing_slot.is_none() {
+                     s.free_compacted_slot(Some(slot));
+diff --git a/crates/victory-d3d12/src/stubs.rs b/crates/victory-d3d12/src/stubs.rs
+index cef6267459780da2885a4dcc09a8bcd9f522d211..8e8ac2f5938594c624bcb13bbdba783a01466042 100644
+--- a/crates/victory-d3d12/src/stubs.rs
++++ b/crates/victory-d3d12/src/stubs.rs
+@@ -1755,16 +1755,16 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
+         }
+     }
+     fn ResourceBarrier(&self, numbarriers: u32, pbarriers: *const D3D12_RESOURCE_BARRIER) {
+-        let barriers = if pbarriers.is_null() {
+-            &[][..]
++        if numbarriers == 0 || pbarriers.is_null() {
++            return;
++        }
++        // SAFETY: the caller's array of this many barriers.
++        let barriers = unsafe { std::slice::from_raw_parts(pbarriers, numbarriers as usize) };
++        if let Some((aliasing, scope)) = classify_legacy_barriers(barriers) {
++            self.push(Cmd::Barrier { aliasing, scope });
+         } else {
+-            // SAFETY: the caller's array of this many barriers.
+-            unsafe { std::slice::from_raw_parts(pbarriers, numbarriers as usize) }
+-        };
+-        let aliasing = barriers
+-            .iter()
+-            .any(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING);
+-        self.push(Cmd::Barrier { aliasing });
++            submit::add(submit::S::NoopBarriersDropped, 1);
++        }
+     }
+     fn ExecuteBundle(&self, pcommandlist: windows_core::Ref<ID3D12GraphicsCommandList>) {
+         stub("ID3D12GraphicsCommandList::ExecuteBundle");
+@@ -2710,20 +2710,85 @@ impl ID3D12GraphicsCommandList6_Impl for List_Impl {
+     }
+ }
+ 
++/// Classifies a legacy `ID3D12GraphicsCommandList::ResourceBarrier` batch for Metal.
++///
++/// Drops no-op `TRANSITION` entries where `StateBefore == StateAfter`, and tracks
++/// referenced base texture handles so buffer-only or unrelated-texture transitions
++/// do not flush unrelated deferred RTV/DSV clears.
++fn classify_legacy_barriers(barriers: &[D3D12_RESOURCE_BARRIER]) -> Option<(bool, BarrierScope)> {
++    let mut any = false;
++    let mut aliasing = false;
++    let mut all_scope = false;
++    let mut tex_bases = Vec::new();
++    for b in barriers {
++        match b.Type {
++            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
++                any = true;
++                aliasing = true;
++                all_scope = true;
++            }
++            D3D12_RESOURCE_BARRIER_TYPE_UAV => {
++                any = true;
++                all_scope = true;
++            }
++            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
++                // SAFETY: union variant matches `D3D12_RESOURCE_BARRIER_TYPE_TRANSITION`.
++                let t = unsafe { &*b.Anonymous.Transition };
++                if t.StateBefore == t.StateAfter {
++                    continue;
++                }
++                any = true;
++                if !all_scope {
++                    let res: Option<&ID3D12Resource> = t.pResource.as_ref();
++                    if let Some(r) = resource::of(res) {
++                        if r.texture != 0 {
++                            let base = textures::base_texture(r.texture);
++                            if base != 0 {
++                                if !tex_bases.contains(&base) {
++                                    tex_bases.push(base);
++                                }
++                            } else {
++                                all_scope = true;
++                            }
++                        }
++                        // Buffers (`r.texture == 0`) cannot carry pending RTV/DSV clears.
++                    } else {
++                        all_scope = true;
++                    }
++                }
++            }
++            _ => {
++                any = true;
++                all_scope = true;
++            }
++        }
++    }
++    any.then(|| {
++        let scope = if all_scope {
++            BarrierScope::All
++        } else {
++            BarrierScope::Textures(tex_bases)
++        };
++        (aliasing, scope)
++    })
++}
++
+ /// Classifies a `ID3D12GraphicsCommandList7::Barrier` batch for Metal.
+ ///
+ /// Metal has no D3D12 texture layouts, so entries with `SyncBefore == NONE` or
+ /// `SyncAfter == NONE` (pure layout transitions) require no encoder barrier.
+-/// Returns `None` when no entry synchronizes work, or `Some(aliasing)` when a
+-/// barrier is needed (`aliasing` is set only for explicit `DISCARD` barriers,
+-/// not ordinary `LayoutBefore == UNDEFINED` transitions, so blit encoder
+-/// merging stays intact).
+-fn classify_enhanced_barriers(groups: &[D3D12_BARRIER_GROUP]) -> Option<bool> {
++/// Returns `None` when no entry synchronizes work, or `Some((aliasing, scope))`
++/// when a barrier is needed (`aliasing` is set only for explicit `DISCARD`
++/// barriers, not ordinary `LayoutBefore == UNDEFINED` transitions, so blit
++/// encoder merging stays intact).
++fn classify_enhanced_barriers(groups: &[D3D12_BARRIER_GROUP]) -> Option<(bool, BarrierScope)> {
+     let synchronizes = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC| {
+         before != D3D12_BARRIER_SYNC_NONE && after != D3D12_BARRIER_SYNC_NONE
+     };
+     let mut any = false;
+     let mut aliasing = false;
++    let mut all_scope = false;
++    let mut tex_bases = Vec::new();
+     for g in groups {
+         let n = g.NumBarriers as usize;
+         if n == 0 {
+@@ -2738,6 +2803,7 @@ fn classify_enhanced_barriers(groups: &[D3D12_BARRIER_GROUP]) -> Option<bool> {
+                     let globals = unsafe { std::slice::from_raw_parts(ptr, n) };
+                     if globals.iter().any(|b| synchronizes(b.SyncBefore, b.SyncAfter)) {
+                         any = true;
++                        all_scope = true;
+                     }
+                 }
+             }
+@@ -2765,6 +2831,23 @@ fn classify_enhanced_barriers(groups: &[D3D12_BARRIER_GROUP]) -> Option<bool> {
+                         any = true;
+                         if (b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0) != 0 {
+                             aliasing = true;
++                            all_scope = true;
++                        } else if !all_scope {
++                            let res: Option<&ID3D12Resource> = b.pResource.as_ref();
++                            if let Some(r) = resource::of(res) {
++                                if r.texture != 0 {
++                                    let base = textures::base_texture(r.texture);
++                                    if base != 0 {
++                                        if !tex_bases.contains(&base) {
++                                            tex_bases.push(base);
++                                        }
++                                    } else {
++                                        all_scope = true;
++                                    }
++                                }
++                            } else {
++                                all_scope = true;
++                            }
+                         }
+                     }
+                 }
+@@ -2772,7 +2855,14 @@ fn classify_enhanced_barriers(groups: &[D3D12_BARRIER_GROUP]) -> Option<bool> {
+             _ => {}
+         }
+     }
+-    any.then_some(aliasing)
++    any.then(|| {
++        let scope = if all_scope {
++            BarrierScope::All
++        } else {
++            BarrierScope::Textures(tex_bases)
++        };
++        (aliasing, scope)
++    })
+ }
+ 
+ impl ID3D12GraphicsCommandList7_Impl for List_Impl {
+@@ -2788,11 +2878,13 @@ impl ID3D12GraphicsCommandList7_Impl for List_Impl {
+         // full aliasing barrier even when SyncBefore or SyncAfter is NONE so
+         // deferred clears flush and concurrent compute / merged blit encoders
+         // cannot overlap across aliased textures.
+-        if classified != Some(true) && enhanced_barriers_alias_placed_heap(groups) {
+-            classified = Some(true);
++        if !matches!(classified, Some((true, _))) && enhanced_barriers_alias_placed_heap(groups) {
++            classified = Some((true, BarrierScope::All));
+         }
+-        if let Some(aliasing) = classified {
+-            self.push(Cmd::Barrier { aliasing });
++        if let Some((aliasing, scope)) = classified {
++            self.push(Cmd::Barrier { aliasing, scope });
++        } else {
++            submit::add(submit::S::NoopBarriersDropped, 1);
+         }
+     }
+ }
+@@ -3184,7 +3276,10 @@ mod barrier_tests {
+                 pTextureBarriers: &non_discard,
+             },
+         }];
+-        assert_eq!(classify_enhanced_barriers(&g_non_discard), Some(false));
++        assert_eq!(
++            classify_enhanced_barriers(&g_non_discard),
++            Some((false, BarrierScope::All))
++        );
+ 
+         // Syncing texture barrier WITH DISCARD sets aliasing = true.
+         let discard = D3D12_TEXTURE_BARRIER {
+@@ -3202,7 +3297,10 @@ mod barrier_tests {
+                 pTextureBarriers: &discard,
+             },
+         }];
+-        assert_eq!(classify_enhanced_barriers(&g_discard), Some(true));
++        assert_eq!(
++            classify_enhanced_barriers(&g_discard),
++            Some((true, BarrierScope::All))
++        );
+ 
+         // Global barrier with SyncAfter = NONE is a no-op on Metal.
+         let global_noop = D3D12_GLOBAL_BARRIER {
+@@ -3233,6 +3331,75 @@ mod barrier_tests {
+                 pGlobalBarriers: &global_copy,
+             },
+         }];
+-        assert_eq!(classify_enhanced_barriers(&g_copy), Some(false));
++        assert_eq!(
++            classify_enhanced_barriers(&g_copy),
++            Some((false, BarrierScope::All))
++        );
++
++        // Pure buffer enhanced barrier synchronizes without flushing texture clears.
++        let buf_sync = D3D12_BUFFER_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_COPY,
++            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
++            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
++            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
++            ..Default::default()
++        };
++        let g_buf = [D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_BUFFER,
++            NumBarriers: 1,
++            Anonymous: D3D12_BARRIER_GROUP_0 {
++                pBufferBarriers: &buf_sync,
++            },
++        }];
++        assert_eq!(
++            classify_enhanced_barriers(&g_buf),
++            Some((false, BarrierScope::Textures(Vec::new())))
++        );
++    }
++
++    #[test]
++    fn legacy_barrier_classification_drops_noop_transitions() {
++        let noop = D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++            Anonymous: D3D12_RESOURCE_BARRIER_0 {
++                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
++                    pResource: std::mem::ManuallyDrop::new(None),
++                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                    StateBefore: D3D12_RESOURCE_STATE_COMMON,
++                    StateAfter: D3D12_RESOURCE_STATE_COMMON,
++                }),
++            },
++        };
++        assert_eq!(classify_legacy_barriers(&[noop]), None);
++
++        let uav = D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
++            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++            Anonymous: D3D12_RESOURCE_BARRIER_0 {
++                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
++                    pResource: std::mem::ManuallyDrop::new(None),
++                }),
++            },
++        };
++        assert_eq!(
++            classify_legacy_barriers(&[uav]),
++            Some((false, BarrierScope::All))
++        );
++
++        let alias = D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
++            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++            Anonymous: D3D12_RESOURCE_BARRIER_0 {
++                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
++                    pResourceBefore: std::mem::ManuallyDrop::new(None),
++                    pResourceAfter: std::mem::ManuallyDrop::new(None),
++                }),
++            },
++        };
++        assert_eq!(
++            classify_legacy_barriers(&[alias]),
++            Some((true, BarrierScope::All))
++        );
+     }
+ }
+diff --git a/crates/victory-d3d12/src/submit.rs b/crates/victory-d3d12/src/submit.rs
+index 904681e86e4822482f65fa53b34249daf067ca9c..8152a3b9ae2066a80447bc6e3473b34c0abf29f8 100644
+--- a/crates/victory-d3d12/src/submit.rs
++++ b/crates/victory-d3d12/src/submit.rs
+@@ -280,6 +280,17 @@ pub(crate) enum Open {
+         reads: Vec<order::Span>,
+         writes: Vec<order::Span>,
+     },
++    /// Open `MTLAccelerationStructureCommandEncoder` batching independent
++    /// BLAS builds/refits/copies/compacted-size writes across disjoint
++    /// 256-byte scratch slices.
++    Accel {
++        encoder: Handle,
++        written_as: Vec<Handle>,
++        scratch_buf: Handle,
++        scratch_cursor: u64,
++        deferred_postbuild: Vec<(u64, u32)>,
++        ops: u32,
++    },
+ }
+ 
+ /// The command buffer being encoded and its open encoder, for one
+@@ -489,6 +500,7 @@ impl Batch {
+             match self.open {
+                 Open::Blit { .. } => S::ComputeAfterBlit,
+                 Open::Render(_) => S::ComputeAfterRender,
++                Open::Accel { .. } => S::ComputeAfterAccel,
+                 _ => S::ComputeAfterNone,
+             },
+             1,
+@@ -533,6 +545,16 @@ impl Batch {
+     /// A render encoder for `info`, after what is open is ended; the caller
+     /// keeps its pass in `open`.
+     pub(crate) fn render(&mut self, info: &mut RenderPassInfo) -> Option<Handle> {
++        add(
++            match self.open {
++                Open::Blit { .. } => S::RenderAfterBlit,
++                Open::Compute { .. } => S::RenderAfterCompute,
++                Open::Render(_) => S::RenderAfterRender,
++                Open::Accel { .. } => S::RenderAfterAccel,
++                Open::None => S::RenderAfterNone,
++            },
++            1,
++        );
+         self.end();
+         let _t = prof::time(prof::P::OpenRender);
+         let cmdbuf = self.cmdbuf();
+@@ -591,8 +613,10 @@ impl Batch {
+             add(
+                 match self.open {
+                     Open::Blit { .. } => S::BlitAfterBlit,
++                    Open::Render(_) => S::BlitAfterRender,
++                    Open::Compute { .. } => S::BlitAfterCompute,
++                    Open::Accel { .. } => S::BlitAfterAccel,
+                     Open::None => S::BlitAfterNone,
+-                    _ => S::BlitAfterOther,
+                 },
+                 1,
+             );
+@@ -749,9 +773,10 @@ impl Batch {
+         }
+     }
+ 
+-    /// Encodes a Metal acceleration-structure encoder (`MTLAccelerationStructureCommandEncoder`)
+-    /// into the current command buffer, ordered behind all prior work (and before
+-    /// all subsequent work) via `fence(self.gpu)`.
++    /// Encodes a standalone Metal acceleration-structure encoder
++    /// (`MTLAccelerationStructureCommandEncoder`) into the current command
++    /// buffer, ordered behind all prior work (and before all subsequent work)
++    /// via `fence(self.gpu)`.
+     pub(crate) fn rt_run(&mut self, label: &str, run: impl FnOnce(Handle, Handle)) {
+         self.end_encoder();
+         self.join();
+@@ -768,10 +793,130 @@ impl Batch {
+             fence(self.gpu)
+         };
+         run(cmdbuf, f);
++        add(S::AccelEncoders, 1);
++        add(S::AccelOps, 1);
+         self.work += 1;
+         self.after_encoder();
+     }
+ 
++    /// Prepares an open `MTLAccelerationStructureCommandEncoder` for an RT op
++    /// reading `read_as`, writing `write_as`, and needing `need_scratch` bytes
++    /// inside `scratch_buf` (capacity `scratch_cap`). Reuses the currently open
++    /// `Open::Accel` whenever independent and scratch fits; otherwise closes it
++    /// and opens a new encoder chained through `fence(self.gpu)`.
++    pub(crate) fn accel_encoder(
++        &mut self,
++        label: &str,
++        read_as: Handle,
++        write_as: Handle,
++        scratch_buf: Handle,
++        scratch_cap: u64,
++        need_scratch: u64,
++    ) -> Result<(Handle, u64), String> {
++        let msc = self
++            .gpu
++            .msc
++            .ok_or_else(|| "victorymsc unavailable for RT encoder".to_string())?;
++        let standalone = sync() || profile();
++        let aligned_need = if need_scratch > 0 {
++            need_scratch.max(256).next_multiple_of(256)
++        } else {
++            0
++        };
++        let can_reuse = !standalone
++            && matches!(
++                &self.open,
++                Open::Accel {
++                    written_as,
++                    scratch_buf: open_scratch,
++                    scratch_cursor,
++                    ..
++                } if (read_as == 0 || !written_as.contains(&read_as))
++                    && (write_as == 0 || !written_as.contains(&write_as))
++                    && (aligned_need == 0
++                        || (*open_scratch == 0 || *open_scratch == scratch_buf)
++                            && scratch_cursor.saturating_add(aligned_need) <= scratch_cap)
++            );
++        if !can_reuse {
++            self.end_encoder();
++            self.join();
++            if fence(self.gpu) == 0 {
++                self.commit();
++            }
++            let cmdbuf = self.cmdbuf();
++            let f = if order::mode() == order::Mode::None {
++                0
++            } else {
++                fence(self.gpu)
++            };
++            // SAFETY: `cmdbuf` has no open encoder and `f` is 0 or a live fence.
++            let encoder = unsafe { msc.rt_begin_encoder(cmdbuf, f) }?;
++            if debug::msc(self.gpu).is_some() {
++                self.notes.push(format!("rt: {label}"));
++            }
++            self.update = f;
++            add(S::AccelEncoders, 1);
++            self.open = Open::Accel {
++                encoder,
++                written_as: Vec::new(),
++                scratch_buf: 0,
++                scratch_cursor: 0,
++                deferred_postbuild: Vec::new(),
++                ops: 0,
++            };
++        }
++        let Open::Accel {
++            encoder,
++            written_as,
++            scratch_buf: open_scratch,
++            scratch_cursor,
++            ops,
++            ..
++        } = &mut self.open
++        else {
++            unreachable!("Open::Accel just opened");
++        };
++        let scratch_offset = if aligned_need > 0 {
++            if *open_scratch == 0 {
++                *open_scratch = scratch_buf;
++                *scratch_cursor = 0;
++            }
++            let off = *scratch_cursor;
++            *scratch_cursor = off.saturating_add(aligned_need);
++            off
++        } else {
++            0
++        };
++        if write_as != 0 {
++            written_as.push(write_as);
++        }
++        *ops += 1;
++        self.work += 1;
++        add(S::AccelOps, 1);
++        Ok((*encoder, scratch_offset))
++    }
++
++    /// Defers a D3D12 postbuild `u64` write until the open `Open::Accel` ends
++    /// so consecutive BLAS builds do not alternate AS and compute encoders.
++    pub(crate) fn defer_accel_postbuild(&mut self, dst_va: u64, count: u32) -> bool {
++        if let Open::Accel {
++            deferred_postbuild, ..
++        } = &mut self.open
++        {
++            deferred_postbuild.push((dst_va, count));
++            true
++        } else {
++            false
++        }
++    }
++
++    /// Closes an open `Open::Accel` immediately in sync/profile modes.
++    pub(crate) fn finish_accel_op(&mut self) {
++        if sync() || profile() {
++            self.end();
++        }
++    }
++
+     /// Before work that writes the shader-visible heap whose Metal buffer is
+     /// `heap` (a heap translation, `heaps::encode`): every encoder before it
+     /// that bound the heap is done before the next encoder starts. Shaders
+@@ -810,10 +955,13 @@ impl Batch {
+     }
+ 
+     /// A barrier in the order of encoders; an open blit encoder stays open
+-    /// where `blit_stays` and nothing runs beside it.
++    /// where `blit_stays` and nothing runs beside it. An open acceleration
++    /// structure encoder always ends on a barrier so subsequent work sees it
++    /// (and any deferred postbuild writes) behind the fence.
+     fn order_barrier(&mut self, blit_stays: bool) {
+         let blit = matches!(self.open, Open::Blit { .. });
+-        let can_keep = !blit || blit_stays;
++        let accel = matches!(self.open, Open::Accel { .. });
++        let can_keep = (!blit || blit_stays) && !accel;
+         if order::order().barrier_if_kept(can_keep) {
+             self.end();
+             order::order().barrier();
+@@ -1052,6 +1200,25 @@ impl Batch {
+                 }
+                 self.bound_pool = Some(pass.bound);
+             }
++            Open::Accel {
++                encoder,
++                deferred_postbuild,
++                ..
++            } => {
++                if let Some(msc) = self.gpu.msc {
++                    // SAFETY: `encoder` is our retained open AS encoder.
++                    if let Err(e) = unsafe { msc.rt_end_encoder(encoder, f) } {
++                        tracing::warn!(err = %e, "victory-d3d12 rt: rt_end_encoder failed");
++                        eprintln!("victory-d3d12 rt (rt_end_encoder): {e}");
++                    }
++                }
++                order::order().close();
++                if !deferred_postbuild.is_empty() {
++                    crate::rt::flush_deferred_postbuild(self, &deferred_postbuild);
++                    self.end_encoder();
++                }
++                return true;
++            }
+         }
+         order::order().close();
+         true
+@@ -1828,6 +1995,8 @@ pub(crate) enum S {
+     RenderEncoders,
+     ComputeEncoders,
+     BlitEncoders,
++    AccelEncoders,
++    AccelOps,
+     Draws,
+     Dispatches,
+     Copies,
+@@ -1865,15 +2034,26 @@ pub(crate) enum S {
+     Presents,
+     PresentUs,
+     Barriers,
++    NoopBarriersDropped,
++    ClearsFlushedByBarrier,
++    ClearsKeptByBarrier,
+     BlitsKept,
+     FenceWaits,
+     Joins,
+     BlitAfterBlit,
+-    BlitAfterOther,
++    BlitAfterRender,
++    BlitAfterCompute,
++    BlitAfterAccel,
+     BlitAfterNone,
+     ComputeAfterBlit,
+     ComputeAfterRender,
++    ComputeAfterAccel,
+     ComputeAfterNone,
++    RenderAfterBlit,
++    RenderAfterCompute,
++    RenderAfterRender,
++    RenderAfterAccel,
++    RenderAfterNone,
+     HeapPatches,
+     HeapPatchUs,
+     Errors,
+@@ -1969,7 +2149,7 @@ pub(crate) fn report() {
+     };
+     let line = format!(
+         "victory-d3d12: per {unit} ({presents} presents in {secs:.1} s): {:.1} submissions of {:.1} lists, \
+-         {:.1} command buffers (at most {} in flight), encoders {:.1} render {:.1} compute {:.1} blit; \
++         {:.1} command buffers (at most {} in flight), encoders {:.1} render {:.1} compute {:.1} blit {:.1} accel ({:.0} ops); \
+          {:.0} draws, {:.0} dispatches, {:.0} copies, {:.1} recorded Metal work; indirect {:.0} on the GPU ({:.1} calls counted there, {:.1} of geometry pipelines), {:.0} read on the CPU; \
+          ms: in ExecuteCommandLists {:.1}, GPU busy {:.1} (command buffers end to end {:.1}); CPU waits \
+          for the GPU: {}; pipelines made at a draw {:.1} ({:.1} ms), made {:.1} ({:.1} ms: conversions {:.1}, \
+@@ -1982,6 +2162,8 @@ pub(crate) fn report() {
+         n(S::RenderEncoders),
+         n(S::ComputeEncoders),
+         n(S::BlitEncoders),
++        n(S::AccelEncoders),
++        n(S::AccelOps),
+         n(S::Draws),
+         n(S::Dispatches),
+         n(S::Copies),
+@@ -2033,26 +2215,40 @@ pub(crate) fn report() {
+         tracing::info!("{line}");
+         eprintln!("{line}");
+     }
+-    let encoders = g(S::RenderEncoders) + g(S::ComputeEncoders) + g(S::BlitEncoders);
++    let encoders =
++        g(S::RenderEncoders) + g(S::ComputeEncoders) + g(S::BlitEncoders) + g(S::AccelEncoders);
+     let line = timeline::line(unit, per, secs, g(S::GpuBusyNs), encoders);
+     tracing::info!("{line}");
+     eprintln!("{line}");
+     let line = format!(
+-        "victory-d3d12: encoders per {unit} ordered {:?}: {:.1} resource barriers ({:.1} with a blit encoder kept open \
+-         across them), {:.1} fence waits ({:.2} an encoder), {:.1} joins; blit encoders opened after a blit encoder {:.1}, after compute or render work {:.1}, after none \
+-         open {:.1}; compute encoders after a blit encoder {:.1}, after a render pass {:.1}, after none open {:.1}",
++        "victory-d3d12: encoders per {unit} ordered {:?}: {:.1} resource barriers ({:.1} noop dropped, {:.1} with a blit encoder kept open \
++         across them, clears flushed {:.1} kept {:.1}), {:.1} fence waits ({:.2} an encoder), {:.1} joins; \
++         blit after blit {:.1} render {:.1} compute {:.1} accel {:.1} none {:.1}; \
++         compute after blit {:.1} render {:.1} accel {:.1} none {:.1}; \
++         render after blit {:.1} compute {:.1} render {:.1} accel {:.1} none {:.1}",
+         order::mode(),
+         n(S::Barriers),
++        n(S::NoopBarriersDropped),
+         n(S::BlitsKept),
++        n(S::ClearsFlushedByBarrier),
++        n(S::ClearsKeptByBarrier),
+         n(S::FenceWaits),
+         g(S::FenceWaits) as f64 / encoders.max(1) as f64,
+         n(S::Joins),
+         n(S::BlitAfterBlit),
+-        n(S::BlitAfterOther),
++        n(S::BlitAfterRender),
++        n(S::BlitAfterCompute),
++        n(S::BlitAfterAccel),
+         n(S::BlitAfterNone),
+         n(S::ComputeAfterBlit),
+         n(S::ComputeAfterRender),
++        n(S::ComputeAfterAccel),
+         n(S::ComputeAfterNone),
++        n(S::RenderAfterBlit),
++        n(S::RenderAfterCompute),
++        n(S::RenderAfterRender),
++        n(S::RenderAfterAccel),
++        n(S::RenderAfterNone),
+     );
+     tracing::info!("{line}");
+     eprintln!("{line}");
+diff --git a/crates/victory-metal/src/lib.rs b/crates/victory-metal/src/lib.rs
+index 13f70a404d3ec710ba8ded688100d91563ca4cb5..51900542f1765c8fc3d8fc145bc09d88e7f5def6 100644
+--- a/crates/victory-metal/src/lib.rs
++++ b/crates/victory-metal/src/lib.rs
+@@ -2511,4 +2511,128 @@ impl Msc {
+         // SAFETY: by the caller.
+         unsafe { self.rt_call(&mut p) }
+     }
++
++    /// Opens and retains an `MTLAccelerationStructureCommandEncoder` on `cmdbuf`,
++    /// optionally waiting for `fence`. Must be closed via [`Self::rt_end_encoder`].
++    ///
++    /// # Safety
++    /// `cmdbuf` is a live `MTLCommandBuffer` with no open encoder and `fence` is 0 or a live `MTLFence`.
++    pub unsafe fn rt_begin_encoder(&self, cmdbuf: Handle, fence: Handle) -> Result<Handle, String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_BEGIN_AS_ENCODER,
++            cmdbuf,
++            fence,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.rt_call(&mut p) }?;
++        Ok(p.dest_as)
++    }
++
++    /// Optionally updates `fence`, calls `endEncoding`, and releases an encoder
++    /// previously returned by [`Self::rt_begin_encoder`].
++    ///
++    /// # Safety
++    /// `encoder` is a retained open encoder from [`Self::rt_begin_encoder`] and `fence` is 0 or a live `MTLFence`.
++    pub unsafe fn rt_end_encoder(&self, encoder: Handle, fence: Handle) -> Result<(), String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_END_AS_ENCODER,
++            dest_as: encoder,
++            fence,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.rt_call(&mut p) }
++    }
++
++    /// Encodes a BLAS build or refit (+ optional compacted size write) onto an
++    /// already-open encoder from [`Self::rt_begin_encoder`].
++    ///
++    /// # Safety
++    /// `encoder` is a live open `MTLAccelerationStructureCommandEncoder` and all
++    /// non-zero handles are live Metal objects.
++    #[allow(clippy::too_many_arguments)]
++    pub unsafe fn rt_build_blas_in_encoder(
++        &self,
++        encoder: Handle,
++        dest_as: Handle,
++        source_as: Handle,
++        usage: u64,
++        geoms: &[rt::RtGeometryDesc],
++        scratch_buf: Handle,
++        scratch_offset: u64,
++        postbuild_buf: Handle,
++        postbuild_offset: u64,
++    ) -> Result<(), String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_BUILD_BLAS,
++            kind: rt::FLAG_OPEN_ENCODER,
++            usage,
++            cmdbuf: encoder,
++            dest_as,
++            source_as,
++            scratch_buf,
++            scratch_offset,
++            geometries: if geoms.is_empty() {
++                std::ptr::null()
++            } else {
++                geoms.as_ptr()
++            },
++            count: geoms.len() as u32,
++            postbuild_buf,
++            postbuild_offset,
++            ..Default::default()
++        };
++        // SAFETY: by the caller; `geoms` outlives the call.
++        unsafe { self.rt_call(&mut p) }
++    }
++
++    /// Encodes `copyAccelerationStructure` / `copyAndCompactAccelerationStructure`
++    /// onto an already-open encoder from [`Self::rt_begin_encoder`].
++    ///
++    /// # Safety
++    /// `encoder` is a live open `MTLAccelerationStructureCommandEncoder` and all handles are live.
++    pub unsafe fn rt_copy_as_in_encoder(
++        &self,
++        encoder: Handle,
++        dest_as: Handle,
++        source_as: Handle,
++        compact: bool,
++    ) -> Result<(), String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_COPY_AS,
++            kind: rt::FLAG_OPEN_ENCODER | u32::from(compact),
++            cmdbuf: encoder,
++            dest_as,
++            source_as,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.rt_call(&mut p) }
++    }
++
++    /// Encodes `writeCompactedAccelerationStructureSize` onto an already-open
++    /// encoder from [`Self::rt_begin_encoder`].
++    ///
++    /// # Safety
++    /// `encoder` is a live open `MTLAccelerationStructureCommandEncoder` and all handles are live.
++    pub unsafe fn rt_write_compacted_size_in_encoder(
++        &self,
++        encoder: Handle,
++        source_as: Handle,
++        postbuild_buf: Handle,
++        postbuild_offset: u64,
++    ) -> Result<(), String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_WRITE_COMPACTED_SIZE,
++            kind: rt::FLAG_OPEN_ENCODER,
++            cmdbuf: encoder,
++            source_as,
++            postbuild_buf,
++            postbuild_offset,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.rt_call(&mut p) }
++    }
+ }
+diff --git a/crates/victory-metal/src/rt.rs b/crates/victory-metal/src/rt.rs
+index f5f80c52cb10cf4c0a48e75de7f82f80ccee3b0d..a315738265cb1726511e9ecc3f1eb0b03725dedc 100644
+--- a/crates/victory-metal/src/rt.rs
++++ b/crates/victory-metal/src/rt.rs
+@@ -8,6 +8,12 @@ pub const OP_BUILD_BLAS: u32 = 3;
+ pub const OP_BUILD_TLAS: u32 = 4;
+ pub const OP_COPY_AS: u32 = 5;
+ pub const OP_WRITE_COMPACTED_SIZE: u32 = 6;
++pub const OP_BEGIN_AS_ENCODER: u32 = 7;
++pub const OP_END_AS_ENCODER: u32 = 8;
++
++/// When set in `RtParams::kind`, `RtParams::cmdbuf` holds an already-open
++/// `id<MTLAccelerationStructureCommandEncoder>` from `OP_BEGIN_AS_ENCODER`.
++pub const FLAG_OPEN_ENCODER: u32 = 1 << 31;
+ 
+ /// `MTLAccelerationStructureUsage` flags.
+ pub const USAGE_NONE: u64 = 0;
+diff --git a/crates/victorymsc-unix/src/rt.rs b/crates/victorymsc-unix/src/rt.rs
+index 4b525f32c0cf68b17372aec188010bb672498371..a3c602fd7821dc0ff18f41d529a139030cb34025 100644
+--- a/crates/victorymsc-unix/src/rt.rs
++++ b/crates/victorymsc-unix/src/rt.rs
+@@ -10,6 +10,8 @@
+ //! - `OP_BUILD_TLAS (4)`: encodes indirect TLAS build or refit (+ optional compacted size)
+ //! - `OP_COPY_AS (5)`: encodes `copyAccelerationStructure` or `copyAndCompactAccelerationStructure`
+ //! - `OP_WRITE_COMPACTED_SIZE (6)`: encodes standalone `writeCompactedAccelerationStructureSize`
++//! - `OP_BEGIN_AS_ENCODER (7)`: opens and retains an `MTLAccelerationStructureCommandEncoder`
++//! - `OP_END_AS_ENCODER (8)`: updates fence, ends encoding, and releases an open encoder
+ 
+ use crate::objc::{Id, objc_autoreleasePoolPop, objc_autoreleasePoolPush, objc_getClass};
+ 
+@@ -20,6 +22,12 @@ pub const OP_BUILD_BLAS: u32 = 3;
+ pub const OP_BUILD_TLAS: u32 = 4;
+ pub const OP_COPY_AS: u32 = 5;
+ pub const OP_WRITE_COMPACTED_SIZE: u32 = 6;
++pub const OP_BEGIN_AS_ENCODER: u32 = 7;
++pub const OP_END_AS_ENCODER: u32 = 8;
++
++/// When set in `RtParams::kind`, `RtParams::cmdbuf` holds an already-open
++/// `id<MTLAccelerationStructureCommandEncoder>` from `OP_BEGIN_AS_ENCODER`.
++pub const FLAG_OPEN_ENCODER: u32 = 1 << 31;
+ 
+ /// `MTLMatrixLayoutRowMajor` (macOS 15+, matches D3D12 `Transform3x4` row-major 3x4).
+ const MTL_MATRIX_LAYOUT_ROW_MAJOR: i64 = 1;
+@@ -321,9 +329,9 @@ pub unsafe fn run(p: &mut RtParams) -> Result<(), String> {
+                     )?;
+                     encode_build(p, desc)
+                 }
+-                OP_COPY_AS => {
+-                    if p.cmdbuf == 0 || p.source_as == 0 || p.dest_as == 0 {
+-                        return Err("COPY_AS missing cmdbuf, source_as, or dest_as".into());
++                OP_BEGIN_AS_ENCODER => {
++                    if p.cmdbuf == 0 {
++                        return Err("BEGIN_AS_ENCODER missing cmdbuf".into());
+                     }
+                     let enc = send!(p.cmdbuf as Id, c"accelerationStructureCommandEncoder"; -> Id);
+                     if enc.is_null() {
+@@ -332,7 +340,42 @@ pub unsafe fn run(p: &mut RtParams) -> Result<(), String> {
+                     if p.fence != 0 {
+                         send!(enc, c"waitForFence:", p.fence as Id => Id; -> ());
+                     }
+-                    if p.kind != 0 {
++                    // Retain across autorelease pools; balanced by `release` in `OP_END_AS_ENCODER`.
++                    let retained = send!(enc, c"retain"; -> Id);
++                    p.dest_as = retained as u64;
++                    Ok(())
++                }
++                OP_END_AS_ENCODER => {
++                    if p.dest_as == 0 {
++                        return Err("END_AS_ENCODER missing encoder".into());
++                    }
++                    let enc = p.dest_as as Id;
++                    if p.fence != 0 {
++                        send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++                    }
++                    send!(enc, c"endEncoding"; -> ());
++                    send!(enc, c"release"; -> ());
++                    Ok(())
++                }
++                OP_COPY_AS => {
++                    if p.cmdbuf == 0 || p.source_as == 0 || p.dest_as == 0 {
++                        return Err("COPY_AS missing cmdbuf, source_as, or dest_as".into());
++                    }
++                    let open = (p.kind & FLAG_OPEN_ENCODER) != 0;
++                    let compact = (p.kind & 1) != 0;
++                    let enc = if open {
++                        p.cmdbuf as Id
++                    } else {
++                        let enc = send!(p.cmdbuf as Id, c"accelerationStructureCommandEncoder"; -> Id);
++                        if enc.is_null() {
++                            return Err("accelerationStructureCommandEncoder returned null".into());
++                        }
++                        if p.fence != 0 {
++                            send!(enc, c"waitForFence:", p.fence as Id => Id; -> ());
++                        }
++                        enc
++                    };
++                    if compact {
+                         send!(
+                             enc,
+                             c"copyAndCompactAccelerationStructure:toAccelerationStructure:",
+@@ -349,23 +392,31 @@ pub unsafe fn run(p: &mut RtParams) -> Result<(), String> {
+                             -> ()
+                         );
+                     }
+-                    if p.fence != 0 {
+-                        send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++                    if !open {
++                        if p.fence != 0 {
++                            send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++                        }
++                        send!(enc, c"endEncoding"; -> ());
+                     }
+-                    send!(enc, c"endEncoding"; -> ());
+                     Ok(())
+                 }
+                 OP_WRITE_COMPACTED_SIZE => {
+                     if p.cmdbuf == 0 || p.source_as == 0 || p.postbuild_buf == 0 {
+                         return Err("WRITE_COMPACTED_SIZE missing cmdbuf, source_as, or postbuild_buf".into());
+                     }
+-                    let enc = send!(p.cmdbuf as Id, c"accelerationStructureCommandEncoder"; -> Id);
+-                    if enc.is_null() {
+-                        return Err("accelerationStructureCommandEncoder returned null".into());
+-                    }
+-                    if p.fence != 0 {
+-                        send!(enc, c"waitForFence:", p.fence as Id => Id; -> ());
+-                    }
++                    let open = (p.kind & FLAG_OPEN_ENCODER) != 0;
++                    let enc = if open {
++                        p.cmdbuf as Id
++                    } else {
++                        let enc = send!(p.cmdbuf as Id, c"accelerationStructureCommandEncoder"; -> Id);
++                        if enc.is_null() {
++                            return Err("accelerationStructureCommandEncoder returned null".into());
++                        }
++                        if p.fence != 0 {
++                            send!(enc, c"waitForFence:", p.fence as Id => Id; -> ());
++                        }
++                        enc
++                    };
+                     send!(
+                         enc,
+                         c"writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:",
+@@ -375,10 +426,12 @@ pub unsafe fn run(p: &mut RtParams) -> Result<(), String> {
+                         MTL_DATA_TYPE_ULONG => u64;
+                         -> ()
+                     );
+-                    if p.fence != 0 {
+-                        send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++                    if !open {
++                        if p.fence != 0 {
++                            send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++                        }
++                        send!(enc, c"endEncoding"; -> ());
+                     }
+-                    send!(enc, c"endEncoding"; -> ());
+                     Ok(())
+                 }
+                 other => Err(format!("unknown rt op {other}")),
+@@ -389,20 +442,27 @@ pub unsafe fn run(p: &mut RtParams) -> Result<(), String> {
+     }
+ }
+ 
+-/// Encodes build or refit (+ optional compacted-size write) on a fresh
+-/// `MTLAccelerationStructureCommandEncoder` chained through `p.fence`.
++/// Encodes build or refit (+ optional compacted-size write) on either an
++/// already-open encoder (`p.kind & FLAG_OPEN_ENCODER != 0`, handle in `p.cmdbuf`)
++/// or a fresh `MTLAccelerationStructureCommandEncoder` chained through `p.fence`.
+ ///
+ /// # Safety
+ /// An autorelease pool is active and all Metal objects in `p` and `desc` are live.
+ unsafe fn encode_build(p: &RtParams, desc: Id) -> Result<(), String> {
+     unsafe {
+-        let enc = send!(p.cmdbuf as Id, c"accelerationStructureCommandEncoder"; -> Id);
+-        if enc.is_null() {
+-            return Err("accelerationStructureCommandEncoder returned null".into());
+-        }
+-        if p.fence != 0 {
+-            send!(enc, c"waitForFence:", p.fence as Id => Id; -> ());
+-        }
++        let open = (p.kind & FLAG_OPEN_ENCODER) != 0;
++        let enc = if open {
++            p.cmdbuf as Id
++        } else {
++            let enc = send!(p.cmdbuf as Id, c"accelerationStructureCommandEncoder"; -> Id);
++            if enc.is_null() {
++                return Err("accelerationStructureCommandEncoder returned null".into());
++            }
++            if p.fence != 0 {
++                send!(enc, c"waitForFence:", p.fence as Id => Id; -> ());
++            }
++            enc
++        };
+         if p.source_as != 0 {
+             send!(
+                 enc,
+@@ -436,10 +496,12 @@ unsafe fn encode_build(p: &RtParams, desc: Id) -> Result<(), String> {
+                 -> ()
+             );
+         }
+-        if p.fence != 0 {
+-            send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++        if !open {
++            if p.fence != 0 {
++                send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++            }
++            send!(enc, c"endEncoding"; -> ());
+         }
+-        send!(enc, c"endEncoding"; -> ());
+         Ok(())
+     }
+ }
+@@ -724,7 +786,8 @@ mod tests {
+ 
+             let hdr_buf = new_shared_buf(device, 64);
+             std::ptr::write(buf_contents(hdr_buf).cast::<[u64; 2]>(), [tlas_rid, 0]);
+-            res_set.add = &(hdr_buf as u64);
++            let hdr_handle = hdr_buf as u64;
++            res_set.add = &hdr_handle;
+             res_set.adds = 1;
+             crate::residency::apply(&mut res_set).expect("residency hdr");
+ 
+@@ -948,6 +1011,136 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn gpu_batched_multi_blas_in_single_encoder_completes_cleanly() {
++        unsafe {
++            let pool = objc_autoreleasePoolPush();
++            let device = MTLCreateSystemDefaultDevice();
++            let queue = send!(device, c"newCommandQueue"; -> Id);
++            let fence = send!(device, c"newFence"; -> Id);
++
++            let mut res_set = crate::residency::ResidencyParams {
++                device: device as u64,
++                queue: queue as u64,
++                set: 0,
++                add: std::ptr::null(),
++                adds: 0,
++                remove: std::ptr::null(),
++                removes: 0,
++                error: [0; 256],
++            };
++            crate::residency::apply(&mut res_set).expect("residency set");
++
++            let vb = new_shared_buf(device, 256);
++            let verts: [f32; 9] = [-1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0];
++            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), buf_contents(vb), size_of_val(&verts));
++            let geom = RtGeometryDesc {
++                vertex_buffer: vb as u64,
++                vertex_buffer_offset: 0,
++                vertex_stride: 12,
++                triangle_count: 1,
++                vertex_format: 30,
++                flags: 1,
++                ..Default::default()
++            };
++
++            let mut pb = zero_params(OP_PREBUILD_SIZES, device);
++            pb.geometries = &geom;
++            pb.count = 1;
++            run(&mut pb).expect("BLAS sizes");
++            let slice_bytes = pb.build_scratch.max(256).next_multiple_of(256);
++
++            let n = 4usize;
++            let scratch = new_shared_buf(device, slice_bytes * n as u64);
++            let post = new_shared_buf(device, 8 * n as u64);
++            let mut blases = Vec::with_capacity(n);
++            let mut clones = Vec::with_capacity(n);
++            for _ in 0..n {
++                let mut cb = zero_params(OP_CREATE_AS, device);
++                cb.size = pb.size;
++                run(&mut cb).expect("create BLAS");
++                blases.push(cb.dest_as);
++                let mut cc = zero_params(OP_CREATE_AS, device);
++                cc.size = pb.size;
++                run(&mut cc).expect("create clone BLAS");
++                clones.push(cc.dest_as);
++            }
++
++            let mut handles: Vec<u64> = vec![vb as u64, scratch as u64, post as u64];
++            handles.extend_from_slice(&blases);
++            handles.extend_from_slice(&clones);
++            res_set.add = handles.as_ptr();
++            res_set.adds = handles.len() as u64;
++            crate::residency::apply(&mut res_set).expect("residency add");
++
++            let cmdbuf = send!(queue, c"commandBuffer"; -> Id);
++            // Encoder 1: build all 4 BLASes in one retained encoder with disjoint scratch slices.
++            let mut begin = zero_params(OP_BEGIN_AS_ENCODER, device);
++            begin.cmdbuf = cmdbuf as u64;
++            begin.fence = fence as u64;
++            run(&mut begin).expect("begin AS encoder 1");
++            let enc1 = begin.dest_as;
++            assert_ne!(enc1, 0);
++            for (i, &blas) in blases.iter().enumerate() {
++                let mut b = zero_params(OP_BUILD_BLAS, device);
++                b.kind = FLAG_OPEN_ENCODER;
++                b.cmdbuf = enc1;
++                b.dest_as = blas;
++                b.geometries = &geom;
++                b.count = 1;
++                b.scratch_buf = scratch as u64;
++                b.scratch_offset = i as u64 * slice_bytes;
++                b.postbuild_buf = post as u64;
++                b.postbuild_offset = (i * 8) as u64;
++                run(&mut b).expect("batched BLAS build");
++            }
++            let mut end1 = zero_params(OP_END_AS_ENCODER, device);
++            end1.dest_as = enc1;
++            end1.fence = fence as u64;
++            run(&mut end1).expect("end AS encoder 1");
++
++            // Encoder 2: clone all 4 BLASes in a second batched encoder after the fence.
++            let mut begin2 = zero_params(OP_BEGIN_AS_ENCODER, device);
++            begin2.cmdbuf = cmdbuf as u64;
++            begin2.fence = fence as u64;
++            run(&mut begin2).expect("begin AS encoder 2");
++            let enc2 = begin2.dest_as;
++            for i in 0..n {
++                let mut cp = zero_params(OP_COPY_AS, device);
++                cp.kind = FLAG_OPEN_ENCODER; // clone (bit 0 == 0)
++                cp.cmdbuf = enc2;
++                cp.source_as = blases[i];
++                cp.dest_as = clones[i];
++                run(&mut cp).expect("batched BLAS clone");
++            }
++            let mut end2 = zero_params(OP_END_AS_ENCODER, device);
++            end2.dest_as = enc2;
++            end2.fence = fence as u64;
++            run(&mut end2).expect("end AS encoder 2");
++
++            send!(cmdbuf, c"commit"; -> ());
++            send!(cmdbuf, c"waitUntilCompleted"; -> ());
++            let status = send!(cmdbuf, c"status"; -> u64);
++            assert_eq!(status, 4, "batched AS command buffer failed (status={status})");
++
++            let post_sizes = std::slice::from_raw_parts(buf_contents(post).cast::<u64>(), n);
++            for (i, &sz) in post_sizes.iter().enumerate() {
++                assert!(sz > 0, "compacted size slot {i} was not written");
++            }
++
++            for h in blases.into_iter().chain(clones) {
++                send!(h as Id, c"release"; -> ());
++            }
++            send!(post, c"release"; -> ());
++            send!(scratch, c"release"; -> ());
++            send!(vb, c"release"; -> ());
++            send!(fence, c"release"; -> ());
++            send!(queue, c"release"; -> ());
++            send!(device, c"release"; -> ());
++            objc_autoreleasePoolPop(pool);
++        }
++    }
++
+     unsafe extern "C" {
+         fn dispatch_data_create(
+             buffer: *const std::ffi::c_void,

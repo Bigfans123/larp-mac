@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:57:53 +0800
+Subject: [PATCH 10/11] fix(macos-uma): restore mimalloc gnullvm TLS hooks,
+ skip ownedslab on UMA, add commit-guard hysteresis
+
+---
+ apps/larp/src/main.rs                |  46 ++++++++++
+ crates/larp-gpu/src/indirect.rs      |  53 ++++++-----
+ crates/larp-gpu/src/pipeline/make.rs | 127 ++++++++++++++++++++-------
+ crates/larp-gpu/src/query.rs         |   1 +
+ crates/larp-gpu/src/queue.rs         |   2 +
+ crates/larp-gpu/src/shadow.rs        |   7 +-
+ crates/larp-hle/src/modules/xmem.rs  |   1 -
+ 7 files changed, 182 insertions(+), 55 deletions(-)
+
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 7b437ae7a501df73dce091416f663f957b23713e..4e3bdba1818cc7afbb5fc136bce980eed8ed0cbb 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -57,6 +57,52 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ #[global_allocator]
+ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+ 
++/// Restore mimalloc's Windows PE TLS callbacks under `x86_64-pc-windows-gnullvm`.
++///
++/// Upstream mimalloc v3 registers `.CRT$XLB` / `.CRT$XLY` via MSVC-only
++/// `#pragma const_seg` + `#pragma comment(linker, "/INCLUDE:...")`, which
++/// Clang/gnullvm ignores. Without these callbacks `os_preloading` never clears
++/// and `DLL_THREAD_DETACH` never invokes `mi_thread_done()`, so short-lived
++/// worker threads leak their per-thread mimalloc heaps.
++#[cfg(all(target_os = "windows", target_env = "gnu"))]
++mod mimalloc_tls {
++    use std::ffi::c_void;
++
++    const DLL_PROCESS_ATTACH: u32 = 1;
++    const DLL_THREAD_DETACH: u32 = 3;
++
++    unsafe extern "C" {
++        fn _mi_auto_process_init();
++        fn mi_thread_done();
++    }
++
++    unsafe extern "system" fn attach(_module: *mut c_void, reason: u32, _reserved: *mut c_void) {
++        if reason == DLL_PROCESS_ATTACH {
++            // SAFETY: runs once on process attach before CRT constructors,
++            // matching mimalloc's `prim.c` `.CRT$XLB` callback.
++            unsafe { _mi_auto_process_init() };
++        }
++    }
++
++    unsafe extern "system" fn detach(_module: *mut c_void, reason: u32, _reserved: *mut c_void) {
++        if reason == DLL_THREAD_DETACH {
++            // SAFETY: runs in `.CRT$XLY` after Rust/CRT TLS destructors when a
++            // thread exits, releasing that thread's mimalloc heap pages.
++            unsafe { mi_thread_done() };
++        }
++    }
++
++    type ImageTlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
++
++    #[used]
++    #[unsafe(link_section = ".CRT$XLB")]
++    static MIMALLOC_TLS_ATTACH: ImageTlsCallback = attach;
++
++    #[used]
++    #[unsafe(link_section = ".CRT$XLY")]
++    static MIMALLOC_TLS_DETACH: ImageTlsCallback = detach;
++}
++
+ #[derive(Parser)]
+ #[command(
+     name = "larp",
+diff --git a/crates/larp-gpu/src/indirect.rs b/crates/larp-gpu/src/indirect.rs
+index 49aab5583a79ab90f324f6ac60220b8d339b5fb8..f3c51a8154e0cad1291f0d8debdf9a89822fb354 100644
+--- a/crates/larp-gpu/src/indirect.rs
++++ b/crates/larp-gpu/src/indirect.rs
+@@ -1095,7 +1095,7 @@ mod clamp_shader_tests {
+     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+     use windows::core::{Interface, PCSTR, s};
+ 
+-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
++    use super::{IN_PARTS, SOURCE, SOURCE_NO_TGSM, SOURCE_NO_TGSM_RAW_ONLY, make_for, record_clamp_at};
+ 
+     #[test]
+     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
+@@ -1105,26 +1105,39 @@ mod clamp_shader_tests {
+         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
+         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
+ 
+-        let mut code: Option<ID3DBlob> = None;
+-        let mut errors: Option<ID3DBlob> = None;
+-        // SAFETY: static source string and entry/target literals live for the call.
+-        let res = unsafe {
+-            D3DCompile(
+-                SOURCE.as_ptr().cast(),
+-                SOURCE.len(),
+-                PCSTR::null(),
+-                None,
+-                None,
+-                s!("main"),
+-                s!("cs_5_1"),
+-                0,
+-                0,
+-                &mut code,
+-                Some(&mut errors),
+-            )
++        let compile = |src: &str| -> windows::core::Result<ID3DBlob> {
++            let mut code: Option<ID3DBlob> = None;
++            let mut errors: Option<ID3DBlob> = None;
++            // SAFETY: static source string and entry/target literals live for the call.
++            unsafe {
++                D3DCompile(
++                    src.as_ptr().cast(),
++                    src.len(),
++                    PCSTR::null(),
++                    None,
++                    None,
++                    s!("main"),
++                    s!("cs_5_1"),
++                    0,
++                    0,
++                    &mut code,
++                    Some(&mut errors),
++                )?;
++            }
++            Ok(code.expect("compiled DXBC blob"))
++        };
++
++        // Wine's built-in vkd3d-shader rejects indexed groupshared arrays with
++        // E_NOTIMPL; mirror `make_for`'s runtime fallback chain when that happens.
++        let blob = match compile(SOURCE) {
++            Ok(b) => b,
++            Err(first) if first.code() == windows::Win32::Foundation::E_NOTIMPL => {
++                compile(SOURCE_NO_TGSM_RAW_ONLY)
++                    .or_else(|_| compile(SOURCE_NO_TGSM))
++                    .unwrap_or_else(|e| panic!("indirect clamp shader fallback failed to compile: {e:?} (primary: {first:?})"))
++            }
++            Err(e) => panic!("indirect clamp shader failed to compile: {e:?}"),
+         };
+-        assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
+-        let blob = code.expect("compiled DXBC blob");
+         // SAFETY: valid COM blob returned by D3DCompile.
+         assert!(unsafe { blob.GetBufferSize() } > 0);
+     }
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 89fafd49b1bb517f03e243e1934ff95b31cd0f81..0eb119d0b5c8006bd38fc2363c0d8910f783b102 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -240,7 +240,10 @@ impl Pending {
+         if made.is_none() || !self.release_if_unasked(keep_resident) {
+             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+-            if (keep_drawn || keep_quad) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
++            if (keep_drawn || keep_quad || DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
++                && made.is_some()
++                && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
++            {
+                 refresh_drawn_commit_guard();
+             }
+             let _ = self.made.set(made);
+@@ -403,6 +406,7 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
+ /// Stop retaining additional previously-drawn graphics pipelines once Windows
+ /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
+ const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
++const DRAWN_COMMIT_RECOVERY_HYSTERESIS_BYTES: u64 = 512 << 20;
+ const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
+ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+ 
+@@ -429,6 +433,10 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
+     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+ }
+ 
++fn drawn_commit_headroom_recovered(headroom_bytes: u64) -> bool {
++    headroom_bytes >= DRAWN_LOW_COMMIT_HEADROOM_BYTES.saturating_add(DRAWN_COMMIT_RECOVERY_HYSTERESIS_BYTES)
++}
++
+ fn uma_physical_headroom_low(physical_ram: Option<(u64, u64)>, is_uma: bool) -> bool {
+     if !is_uma {
+         return false;
+@@ -436,33 +444,68 @@ fn uma_physical_headroom_low(physical_ram: Option<(u64, u64)>, is_uma: bool) ->
+     physical_ram.is_some_and(|(avail, total)| avail <= crate::cardmem::uma_ram_headroom_bytes(total))
+ }
+ 
+-fn refresh_drawn_commit_guard() {
+-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+-        return;
+-    }
+-    let is_uma = crate::host::host_if_initialized().is_some_and(crate::host::Host::is_uma);
+-    if uma_physical_headroom_low(crate::host::physical_ram(), is_uma) {
+-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+-        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
+-            tracing::warn!(
+-                "pipelines: UMA physical RAM reached headroom floor; pausing drawn-pipeline and quad mask variant retention to avoid swap/OOM"
+-            );
+-        }
+-        return;
++fn uma_physical_headroom_recovered(physical_ram: Option<(u64, u64)>, is_uma: bool) -> bool {
++    if !is_uma {
++        return true;
+     }
+-    if let Some(commit) = SystemCommit::sample()
+-        && drawn_commit_headroom_low(commit.headroom())
++    physical_ram.is_some_and(|(avail, total)| {
++        avail >= crate::cardmem::uma_ram_headroom_bytes(total).saturating_add(DRAWN_COMMIT_RECOVERY_HYSTERESIS_BYTES)
++    })
++}
++
++fn next_drawn_commit_low(
++    was_low: bool,
++    physical_ram: Option<(u64, u64)>,
++    is_uma: bool,
++    commit_headroom: Option<u64>,
++) -> bool {
++    if uma_physical_headroom_low(physical_ram, is_uma)
++        || commit_headroom.is_some_and(drawn_commit_headroom_low)
+     {
++        return true;
++    }
++    if !was_low {
++        return false;
++    }
++    let uma_ok = uma_physical_headroom_recovered(physical_ram, is_uma);
++    let commit_ok = commit_headroom.is_none_or(drawn_commit_headroom_recovered);
++    !(uma_ok && commit_ok)
++}
++
++fn refresh_drawn_commit_guard() {
++    let was_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
++    let is_uma = crate::host::host_if_initialized().is_some_and(crate::host::Host::is_uma);
++    let physical_ram = if is_uma { crate::host::physical_ram() } else { None };
++    let commit = SystemCommit::sample();
++    let commit_headroom = commit.as_ref().map(SystemCommit::headroom);
++    let now_low = next_drawn_commit_low(was_low, physical_ram, is_uma, commit_headroom);
++
++    if now_low {
+         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
+-            tracing::warn!(
+-                used_mib = commit.used >> 20,
+-                limit_mib = commit.limit >> 20,
+-                headroom_mib = commit.headroom() >> 20,
+-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+-            );
++            if uma_physical_headroom_low(physical_ram, is_uma) {
++                tracing::warn!(
++                    avail_mib = physical_ram.map_or(0, |(avail, _)| avail >> 20),
++                    "pipelines: UMA physical RAM reached headroom floor; pausing drawn-pipeline and quad mask variant retention to avoid swap/OOM"
++                );
++            } else if let Some(commit) = commit {
++                tracing::warn!(
++                    used_mib = commit.used >> 20,
++                    limit_mib = commit.limit >> 20,
++                    headroom_mib = commit.headroom() >> 20,
++                    floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
++                    "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
++                );
++            }
+         }
++    } else if was_low {
++        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
++        DRAWN_COMMIT_WARNED.store(false, Ordering::Relaxed);
++        tracing::info!(
++            avail_mib = physical_ram.map_or(0, |(avail, _)| avail >> 20),
++            commit_headroom_mib = commit_headroom.map_or(0, |h| h >> 20),
++            "pipelines: memory headroom recovered above hysteresis margin; resuming drawn-pipeline and quad mask variant retention"
++        );
+     }
+ }
+ 
+@@ -1581,17 +1624,17 @@ fn progress() {
+                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
+             {
+                 last_commit_sample = Instant::now();
+-                if let Some(commit) = SystemCommit::sample() {
+-                    if keep_graphics_pipelines() {
+-                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+-                        if low && !commit_warning_active {
+-                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+-                        }
+-                        commit_warning_active = low;
+-                    }
+-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+-                        refresh_drawn_commit_guard();
++                if keep_graphics_pipelines()
++                    && let Some(commit) = SystemCommit::sample()
++                {
++                    let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
++                    if low && !commit_warning_active {
++                        commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                     }
++                    commit_warning_active = low;
++                }
++                if keep_drawn_pipelines_enabled() {
++                    refresh_drawn_commit_guard();
+                 }
+             }
+             let waiting = WAITING.load(Ordering::Relaxed);
+@@ -3293,6 +3336,24 @@ mod m3_pipeline_make_tests {
+         assert_eq!(uma_worker_pair(12, 12, Some(32), true, true), (12, 12));
+     }
+ 
++    #[test]
++    fn drawn_commit_guard_uses_hysteresis_and_recovers() {
++        use super::next_drawn_commit_low;
++        const GIB: u64 = 1024 * 1024 * 1024;
++        const MIB: u64 = 1024 * 1024;
++        let floor = crate::cardmem::uma_ram_headroom_bytes(16 * GIB);
++
++        // Trips low when UMA physical RAM hits the headroom floor.
++        assert!(next_drawn_commit_low(false, Some((floor, 16 * GIB)), true, Some(8 * GIB)));
++        // Stays low inside the +512 MiB hysteresis band.
++        assert!(next_drawn_commit_low(true, Some((floor + 256 * MIB, 16 * GIB)), true, Some(8 * GIB)));
++        // Recovers once above floor + 512 MiB and Windows commit headroom is healthy.
++        assert!(!next_drawn_commit_low(true, Some((floor + 512 * MIB, 16 * GIB)), true, Some(8 * GIB)));
++        // Stays low if Windows commit headroom is still inside its own hysteresis band.
++        assert!(next_drawn_commit_low(true, Some((floor + 1024 * MIB, 16 * GIB)), true, Some(4 * GIB + 256 * MIB)));
++        assert!(!next_drawn_commit_low(true, Some((floor + 1024 * MIB, 16 * GIB)), true, Some(4 * GIB + 512 * MIB)));
++    }
++
+     #[test]
+     fn prewarm_mode_respects_archive_history_preload_and_overrides() {
+         use super::{PrewarmMode, parse_prewarm_mode, should_prewarm_key};
+diff --git a/crates/larp-gpu/src/query.rs b/crates/larp-gpu/src/query.rs
+index ffc9cbf5068ba221dde547917a8edc48332a32fa..5362a6bd0d120bf5f00ca23efcaf48c7d222e07b 100644
+--- a/crates/larp-gpu/src/query.rs
++++ b/crates/larp-gpu/src/query.rs
+@@ -207,6 +207,7 @@ impl OnList {
+         self.open() || self.touched.load(Ordering::Relaxed)
+     }
+     #[cfg(test)]
++    #[allow(dead_code)]
+     pub(crate) fn mark_touched_for_test(&self) {
+         self.touched.store(true, Ordering::Relaxed);
+     }
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 446a2a0d809d74d3eb250c4fbb446505a37ae02d..a322b6a8fa0029364823cb8dc1008da5b2b43cd6 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -1160,6 +1160,7 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
+ /// title+0x24900a5. It got `E_NOTIMPL` from the missing slot, logged as a
+ /// warning on every exit. The submissions sent to the card are settled so
+ /// the queue is idle, as a suspended one is; arguments are not read.
++#[inline(never)]
+ extern "system" fn suspend(_: This) -> HRESULT {
+     crate::host::settle_for_suspend();
+     S_OK
+@@ -1167,6 +1168,7 @@ extern "system" fn suspend(_: This) -> HRESULT {
+ 
+ /// Resume (0xc0 in newer queues): nothing was stopped by [`suspend`], so
+ /// the queue takes work again at once.
++#[inline(never)]
+ extern "system" fn resume(_: This) -> HRESULT {
+     S_OK
+ }
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index d1e8adeaa264ee1824c71d2adfc5626b15b44738..bbd6b5f483da27f10aa95ff7011804066a759c60 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -2154,9 +2154,14 @@ impl Shadow {
+             buffer
+         });
+         // Else placed with other copies (`crate::ownedslab`), zeroed as a
+-        // committed buffer is.
++        // committed buffer is. On UMA hosts (Apple Silicon / Metal), skip the
++        // 64 KiB-aligned 16 MiB slab so small copies stay 4 KiB-aligned and use
++        // the Metal host's committed buffer pool without inflating UMA RAM.
+         let mut slab = None;
+         let pooled = pooled.or_else(|| {
++            if host.is_uma() {
++                return None;
++            }
+             let (heap, offset, placed) = crate::ownedslab::place(pool_size)?;
+             let buffer = host
+                 .owned_title_buffer(pool_size, Some((&heap, offset)))
+diff --git a/crates/larp-hle/src/modules/xmem.rs b/crates/larp-hle/src/modules/xmem.rs
+index d74c38dbfcb62aa6f65d5bd3404d27218b46d856..fe9e13d691b2d1f2baed2b38fd906777221679f7 100644
+--- a/crates/larp-hle/src/modules/xmem.rs
++++ b/crates/larp-hle/src/modules/xmem.rs
+@@ -1685,7 +1685,6 @@ mod tests {
+         }
+         (base, physical)
+     }
+-    const PAGES: usize = 16;
+ 
+     /// The placeholders (and a view in place of one) the system has over the
+     /// reservation at `base` (start and length in pages), which are then

@@ -1,0 +1,4437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:49:08 +0800
+Subject: [PATCH 6/9] fix(metal): harden residency/RT/placement/MetalFX/archive
+ stability on 16 GB Apple Silicon
+
+- Unify MTLHeap placement options (STORAGE_PRIVATE | HAZARD_TRACKED) across
+  heap creation, size queries, and placed texture allocation
+- Split queue residency into MAIN/TILES/RT groups with separated commit gate,
+  batched removals (64 items / 16 MiB / 250 ms), and lock-free pressure collection
+- Quarantine retired BLASes until referencing live TLAS/clones finish and gate
+  compacted-size slot reuse on completed submission tickets
+- Tune binary archive flushing (32 pipelines / 15s quiet / 180s max age),
+  scope compile pauses strictly to serializeToURL, restore 30s hot-shard idle
+  eviction for 16 GB UMA headroom, and gate FAST_IR=1 BoundsCheck via
+  VICTORY_MSC_BOUNDS_CHECK=1 (preserving fastir1-v1 warm archive reuse)
+- Validate MetalFX scaler/interpolator bindings and Metal 3/4 handle kinds,
+  isolate recorded Metal work into dedicated command buffers, and add atomic
+  staging helper (tools/macos/stage-metal-overlay.sh)
+---
+ crates/victory-d3d12/src/archive.rs          |  10 +-
+ crates/victory-d3d12/src/cache.rs            |  16 +
+ crates/victory-d3d12/src/exec.rs             |  25 +-
+ crates/victory-d3d12/src/memheap.rs          |  12 +-
+ crates/victory-d3d12/src/residency.rs        | 697 +++++++++----------
+ crates/victory-d3d12/src/resource.rs         |  22 +-
+ crates/victory-d3d12/src/rt.rs               | 649 +++++++++--------
+ crates/victory-d3d12/src/submit.rs           | 105 ++-
+ crates/victory-d3d12/src/swapchain.rs        |   7 +-
+ crates/victory-d3d12/src/tiles/heap_tests.rs |  21 +-
+ crates/victory-d3d12/tests/metalfx.rs        |  32 +-
+ crates/victory-d3d12/tests/rt.rs             | 145 +++-
+ crates/victory-d3d12/tests/tables.rs         |  30 +-
+ crates/victory-metal/src/lib.rs              |  12 +-
+ crates/victory-shader/src/msc.rs             |  43 +-
+ crates/victoryfx-unix/src/lib.rs             | 430 ++++++++++--
+ crates/victorymsc-unix/src/archive.rs        | 308 +++++---
+ crates/victorymsc-unix/src/residency.rs      |   5 +-
+ crates/victorymsc-unix/src/rt.rs             |   8 +
+ crates/victorymsc-unix/src/sizes.rs          |  77 +-
+ docs/macos.md                                |   2 +-
+ tools/macos/stage-metal-overlay.sh           |  79 +++
+ 22 files changed, 1779 insertions(+), 956 deletions(-)
+ create mode 100755 tools/macos/stage-metal-overlay.sh
+
+diff --git a/crates/victory-d3d12/src/archive.rs b/crates/victory-d3d12/src/archive.rs
+index 22c36791185ba6b1a00aeea91a938236e255275a..6fa896229c1df338bc572fab1d467a7af7bbb7c3 100644
+--- a/crates/victory-d3d12/src/archive.rs
++++ b/crates/victory-d3d12/src/archive.rs
+@@ -15,9 +15,9 @@
+ //! The folder is a Windows path (`Z:\Users\…`) or a unix one. Unset, empty
+ //! or `0`, nothing here runs and pipelines are made as before.
+ //! `VICTORY_D3D12_PIPELINE_ARCHIVE_MB` bounds what is kept (4096 MB; the
+-//! newest shards). Pipelines made while the switch is on are written 5 s
++//! newest shards). Batches of at least 32 pipelines are written 15 s
+ //! after the last of a burst (`VICTORY_D3D12_PIPELINE_ARCHIVE_QUIET_S`), or
+-//! 60 s after the first unwritten one, whichever comes first, when the
++//! any pending pipelines 180 s after the first unwritten one, whichever comes first, when the
+ //! last device is released, and when VIne saves its pipeline cache at the
+ //! end of a run or a pre-build (`VictoryPipelineArchiveWrite`).
+ //!
+@@ -312,14 +312,14 @@ pub(crate) fn on(gpu: &Gpu) -> Option<&'static Msc> {
+ }
+ 
+ /// A thread of ours that writes what was added once pipelines stop coming
+-/// for 5 s (`VICTORY_D3D12_PIPELINE_ARCHIVE_QUIET_S`), or 12 times that
++/// for 15 s (`VICTORY_D3D12_PIPELINE_ARCHIVE_QUIET_S`), or 12 times that
+ /// after the first unwritten one.
+ fn writer(msc: &'static Msc) {
+     let quiet_ms = std::env::var("VICTORY_D3D12_PIPELINE_ARCHIVE_QUIET_S")
+         .ok()
+         .and_then(|v| v.parse::<u64>().ok())
+         .filter(|&s| s > 0)
+-        .unwrap_or(5)
++        .unwrap_or(15)
+         .saturating_mul(1000);
+     let spawned = std::thread::Builder::new()
+         .name("victory-d3d12-archive".into())
+@@ -328,7 +328,7 @@ fn writer(msc: &'static Msc) {
+             loop {
+                 std::thread::sleep(Duration::from_secs(1));
+                 tick = tick.wrapping_add(1);
+-                write(msc, quiet_ms, quiet_ms.saturating_mul(12));
++                write(msc, quiet_ms, quiet_ms.saturating_mul(12).max(120_000));
+                 if tick.is_multiple_of(5) {
+                     flush_negative();
+                 }
+diff --git a/crates/victory-d3d12/src/cache.rs b/crates/victory-d3d12/src/cache.rs
+index 2cdefc65c885b4155b4f6c4c28d0930320f3b281..8177eedf129a6305f72ac536d44be412f30b9c5b 100644
+--- a/crates/victory-d3d12/src/cache.rs
++++ b/crates/victory-d3d12/src/cache.rs
+@@ -110,6 +110,18 @@ fn fast_ir_tag() -> u32 {
+     })
+ }
+ 
++/// `VICTORY_MSC_BOUNDS_CHECK` opt-in for mode-1 bounds checking, folded into
++/// the conversion cache key so bounds-checked metallibs never mix with default
++/// `FAST_IR=1` caches.
++fn bounds_check_tag() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("VICTORY_MSC_BOUNDS_CHECK")
++            .ok()
++            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
++    })
++}
++
+ /// FNV-1a over `parts`, 128 bits, each part's length first.
+ fn key(parts: &[&[u8]]) -> u128 {
+     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
+@@ -126,6 +138,10 @@ fn key(parts: &[&[u8]]) -> u128 {
+     if fast != 0 {
+         eat(&fast.to_le_bytes());
+     }
++    if fast == 1 && bounds_check_tag() {
++        // Opt-in bounds-checked mode-1 metallibs stay isolated from default fastir1.
++        eat(b"bounds-check-v1");
++    }
+     for p in parts {
+         eat(&(p.len() as u64).to_le_bytes());
+         eat(p);
+diff --git a/crates/victory-d3d12/src/exec.rs b/crates/victory-d3d12/src/exec.rs
+index 3dbc16fb32b30594f0594e6e6b9bd25f0c4f289b..88ceff9a820e9a6da57075850447a941272c0cbf 100644
+--- a/crates/victory-d3d12/src/exec.rs
++++ b/crates/victory-d3d12/src/exec.rs
+@@ -1683,25 +1683,24 @@ fn geometry_groups(
+         batch.encode_compute_helper(|chain, before| {
+             // Independent geometry_groups jobs read finalized indirect records
+             // and write disjoint batch-arena slices, so only the first job
+-            // needs a barrier behind earlier compute work in the same encoder
+-            // and only the first job (or a profiled encoder) needs SET_PSO.
++            // needs a barrier behind earlier compute work in the same encoder.
+             if first_job && before > 0 {
+                 chain.push(CmdMemoryBarrier {
+                     base: CmdBase::new(compute::MEMORY_BARRIER),
+                     scope: scope::BUFFERS | scope::TEXTURES,
+                 });
+             }
+-            if first_job || profile_each {
+-                chain.push(CmdSetPso {
+-                    base: CmdBase::new(compute::SET_PSO),
+-                    pso,
+-                    threadgroup_size: Size {
+-                        width: 64,
+-                        height: 1,
+-                        depth: 1,
+-                    },
+-                });
+-            }
++            // winemetal decodes the threadgroup dimensions per encodeCommands
++            // call. A fresh chain (including after a batch flush) needs SET_PSO.
++            chain.push(CmdSetPso {
++                base: CmdBase::new(compute::SET_PSO),
++                pso,
++                threadgroup_size: Size {
++                    width: 64,
++                    height: 1,
++                    depth: 1,
++                },
++            });
+             for (index, (buffer, offset)) in
+                 [job.records, count, (groups, groups_at), (args, args_at)]
+                     .into_iter()
+diff --git a/crates/victory-d3d12/src/memheap.rs b/crates/victory-d3d12/src/memheap.rs
+index d05c68b6e7320c03ca88416fdf9d0cc5ee684e80..583dd0a292557d0ac11a714b5bc8c195a9881c76 100644
+--- a/crates/victory-d3d12/src/memheap.rs
++++ b/crates/victory-d3d12/src/memheap.rs
+@@ -114,7 +114,7 @@ pub(crate) fn open(
+     .into())
+ }
+ 
+-/// A real Metal `MTLHeap` (`MTLHeapTypePlacement`, private untracked storage)
++/// A real Metal `MTLHeap` (`MTLHeapTypePlacement`, private tracked storage)
+ /// created for texture-only `D3D12_HEAP_TYPE_DEFAULT` alias-pool heaps
+ /// (`larp-gpu::poolheap`). Overlapping textures placed inside this heap share
+ /// the same physical Apple Silicon GPU memory (~700-1,200 MiB savings).
+@@ -132,7 +132,7 @@ impl Drop for PlacementHeap {
+         if self.mtl_heap != 0
+             && let Some(g) = gpu()
+         {
+-            residency::release(g, self.mtl_heap);
++            residency::release_backing(g, self.mtl_heap, self.size, 0);
+         }
+     }
+ }
+@@ -560,11 +560,7 @@ pub(crate) fn unwrap(gpu: &Gpu, key: usize) {
+         .unwrap_or_else(|e| e.into_inner())
+         .remove(&w.gpu);
+     textures::forget_views(0, w.buffer);
+-    residency::release(gpu, w.buffer);
+-    // After the buffer over it, once the work sent before is done.
+-    if w.alias != 0 {
+-        residency::release_alias(w.alias, w.len);
+-    }
++    residency::release_backing(gpu, w.buffer, w.len as u64, w.alias);
+ }
+ 
+ /// A buffer placed at `offset` in `heap`.
+@@ -638,7 +634,7 @@ pub(crate) fn placed_texture(
+         mips,
+         samples: desc.SampleDesc.Count.max(1),
+         usage: info.bits >> 24,
+-        options: victory_metal::STORAGE_PRIVATE | victory_metal::HAZARD_TRACKED,
++        options: victory_metal::PLACEMENT_OPTIONS,
+         length: offset,
+         ..Default::default()
+     };
+diff --git a/crates/victory-d3d12/src/residency.rs b/crates/victory-d3d12/src/residency.rs
+index 3600c69233eab20ab2c5518011f783ff7d18a78d..ea8042162f5ef2f0856e0ec0d27a968ad04b7d04 100644
+--- a/crates/victory-d3d12/src/residency.rs
++++ b/crates/victory-d3d12/src/residency.rs
+@@ -1,420 +1,417 @@
+-//! Residency through one `MTLResidencySet` on the queue: every buffer and
+-//! texture joins it when made and leaves it before it is released, so
+-//! command buffers declare nothing per draw or dispatch. Additions wait for
+-//! the next submission and go in one batch; a removal goes at once, before
+-//! the release. Where the set cannot be made (an older victorymsc or
+-//! macOS), `active` stays false and draws and dispatches declare what they
+-//! use, as before.
++//! Queue residency sets for ordinary resources, sparse mappings and ray tracing.
++//! Additions must be committed before GPU use. Retired allocations stay alive
++//! and resident until the last batch that could reference them completes.
+ 
++use std::sync::MutexGuard;
+ use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::{Duration, Instant};
+ 
+ use super::*;
+ 
+-/// Lock-free mirror of `STATE.set != 0 && !STATE.failed`, queried on every draw
+-/// and dispatch without locking `STATE`.
+-static ACTIVE: AtomicBool = AtomicBool::new(false);
++const REMOVE_COUNT: usize = 64;
++const REMOVE_BYTES: u64 = 16 << 20;
++const REMOVE_INTERVAL: Duration = Duration::from_millis(250);
+ 
+-/// Lock-free mirror of `!STATE.pending.is_empty()`, checked right before
+-/// `MTLCommandBuffer_commit` so allocations created during `ExecuteCommandLists`
+-/// (e.g. hardware ray-tracing acceleration structures) are always committed to
+-/// the residency set before the GPU runs.
+-static PENDING_ADDS: AtomicBool = AtomicBool::new(false);
++struct Retired {
++    handle: Handle,
++    ticket: u64,
++    bytes: u64,
++    /// Writable CPU mapping under a wrapped buffer. Unmap after releasing the buffer.
++    alias: usize,
++}
+ 
+-/// Minimum number of ready in-set retired allocations before `flush` triggers a
+-/// pure-removal `MTLResidencySet` commit between frames when no additions are
+-/// pending (smaller batches piggyback on the next addition or on `drain` at
+-/// `Present`).
+-const DEFER_REMOVALS: usize = 64;
++impl Retired {
++    fn release(self, gpu: &Gpu) {
++        // SAFETY: the caller transferred this reference; its GPU work is done.
++        unsafe { (gpu.wm.NSObject_release)(self.handle) };
++        if self.alias != 0 {
++            alias::free(self.alias, self.bytes as usize);
++        }
++    }
++}
+ 
+-#[derive(Default)]
+ struct State {
+     set: Handle,
+-    pending: Vec<Handle>,
+     failed: bool,
+-    /// Objects let go while work sent before may still use them: whether
+-    /// each is in the set, and the work it waits for (`submit::ticket`).
+-    retired: Vec<(Handle, bool, u64)>,
+-    /// Writable aliases of title memory (`alias`) let go: address, bytes,
+-    /// and the work they wait for, freed after the buffers over them.
+-    aliases: Vec<(usize, usize, u64)>,
++    adding: bool,
++    pending: Vec<Handle>,
++    retired: Vec<Retired>,
++    retired_bytes: u64,
++    last_commit: Option<Instant>,
+ }
+ 
+-static STATE: Mutex<State> = Mutex::new(State {
+-    set: 0,
+-    pending: Vec::new(),
+-    failed: false,
+-    retired: Vec::new(),
+-    aliases: Vec::new(),
+-});
+-
+-fn state() -> std::sync::MutexGuard<'static, State> {
+-    STATE.lock().unwrap_or_else(|e| e.into_inner())
++impl State {
++    fn under_pressure(&self) -> bool {
++        self.retired.len() >= REMOVE_COUNT || self.retired_bytes >= REMOVE_BYTES
++    }
+ }
+ 
+-/// Whether every allocation is resident through the set
+-/// (`VICTORY_D3D12_NO_RESIDENCY` turns the set off, for comparing).
+-pub(crate) fn active() -> bool {
+-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    if *OFF.get_or_init(|| std::env::var_os("VICTORY_D3D12_NO_RESIDENCY").is_some()) {
+-        return false;
+-    }
+-    ACTIVE.load(Ordering::Acquire)
++struct Group {
++    name: &'static str,
++    state: Mutex<State>,
++    /// Serializes Metal calls and sparse mapping holds. Producers only take `state`.
++    commit_gate: Mutex<()>,
++    /// Set under the mutex, cleared only after the Metal commit returns.
++    additions: AtomicBool,
++    pressure: AtomicBool,
+ }
+ 
+-/// Keeps the set as it is while the caller holds what comes back: no
+-/// commit of it is made or under way meanwhile, on any thread (additions
+-/// wait, a removal and the release behind it too). For a tile mapping in
+-/// flight (`tiles::reserved`): the kernel made neither a commit of the set
+-/// nor the mapping of a sparse buffer in the set while the other was
+-/// pending, for seconds (a sample taken in a game: this thread in
+-/// `-[IOGPUMetalResidencySet commit]` and the MTL4 queue in
+-/// `IOGPUCommandQueueSubmitCommandBuffers` for all of it, while a page of a
+-/// sparse buffer outside the set mapped in 4 ms).
+-pub(crate) fn hold() -> impl Sized {
+-    if own_set() {
+-        let t = tiles();
+-        if !t.failed {
+-            return t;
++static MAIN: Group = Group::new("the");
++static TILES: Group = Group::new("the tiles'");
++static RT: Group = Group::new("the ray tracing");
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++
++impl Group {
++    const fn new(name: &'static str) -> Self {
++        Self {
++            name,
++            state: Mutex::new(State {
++                set: 0,
++                failed: false,
++                adding: false,
++                pending: Vec::new(),
++                retired: Vec::new(),
++                retired_bytes: 0,
++                last_commit: None,
++            }),
++            commit_gate: Mutex::new(()),
++            additions: AtomicBool::new(false),
++            pressure: AtomicBool::new(false),
+         }
+     }
+-    state()
+-}
+ 
+-/// A second set on the queue for what tile mappings name: the placement
+-/// heaps and the sparse buffers ([`add_tiles`]). The kernel made neither a
+-/// commit of the one set nor the mapping of a sparse buffer in it while
+-/// the other was pending, for seconds at a time ([`hold`]), and the one set
+-/// is committed for every resource the title makes or frees. This one
+-/// changes only when a heap or a sparse buffer comes or goes, and only it
+-/// is kept still while a mapping is in flight.
+-static TILES: Mutex<State> = Mutex::new(State {
+-    set: 0,
+-    pending: Vec::new(),
+-    failed: false,
+-    retired: Vec::new(),
+-    aliases: Vec::new(),
+-});
+-
+-fn tiles() -> std::sync::MutexGuard<'static, State> {
+-    TILES.lock().unwrap_or_else(|e| e.into_inner())
+-}
++    fn lock(&self) -> MutexGuard<'_, State> {
++        self.state.lock().unwrap_or_else(|e| e.into_inner())
++    }
+ 
+-/// Whether heaps and sparse buffers have the set of their own
+-/// (`VICTORY_D3D12_TILES_OWN_SET`, on unless 0; only tiles reach it).
+-fn own_set() -> bool {
+-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var("VICTORY_D3D12_TILES_OWN_SET").map_or(true, |v| v != "0"))
+-}
++    fn main(&self) -> bool {
++        std::ptr::eq(self, &MAIN)
++    }
+ 
+-/// A placement heap or a sparse buffer `h` joins its set ([`TILES`]) at the
+-/// next submission or mapping; the one set where that set could not be
+-/// made.
+-pub(crate) fn add_tiles(h: Handle) {
+-    if h == 0 {
+-        return;
++    fn add(&self, h: Handle) {
++        if h == 0 {
++            return;
++        }
++        let mut s = self.lock();
++        if s.failed {
++            if !self.main() {
++                drop(s);
++                MAIN.add(h);
++            }
++        } else {
++            s.pending.push(h);
++            self.additions.store(true, Ordering::Release);
++        }
+     }
+-    if own_set() {
+-        let mut t = tiles();
+-        if !t.failed {
+-            t.pending.push(h);
++
++    fn retire(&self, gpu: &Gpu, item: Retired) {
++        if item.handle == 0 {
+             return;
+         }
++        let mut s = self.lock();
++        if s.failed && !self.main() {
++            drop(s);
++            return MAIN.retire(gpu, item);
++        }
++        // A batch that is still encoding can use a pending addition. Leave it
++        // pending for the pre-commit flush and retire it behind that batch.
++        let ready = item.ticket <= submit::done_ticket();
++        if ready {
++            let pending = s.pending.iter().position(|&p| p == item.handle);
++            if let Some(i) = pending {
++                s.pending.swap_remove(i);
++                self.additions
++                    .store(s.adding || !s.pending.is_empty(), Ordering::Release);
++            }
++            if pending.is_some() || s.failed || (s.set == 0 && !s.adding) {
++                drop(s);
++                return item.release(gpu);
++            }
++        }
++        let ticket = item.ticket;
++        s.retired_bytes += item.bytes;
++        s.retired.push(item);
++        let bulk = s.under_pressure();
++        self.pressure.store(bulk, Ordering::Release);
++        // Evictions can arrive after the last Present or even the last GPU completion.
++        if ticket <= submit::done_ticket()
++            && (bulk
++                || s.last_commit
++                    .is_some_and(|t| t.elapsed() >= REMOVE_INTERVAL))
++        {
++            drop(s);
++            if bulk && !std::ptr::eq(self, &TILES) {
++                self.flush(gpu);
++            } else {
++                self.try_collect(gpu);
++            }
++        }
+     }
+-    add(h);
+-}
+ 
+-/// `h` of [`add_tiles`] leaves its set as [`leave`] has it leave the one
+-/// set: once the work sent before is done, kept alive until then.
+-pub(crate) fn leave_tiles(gpu: &Gpu, h: Handle) {
+-    if h == 0 {
+-        return;
++    fn gate(&self) -> MutexGuard<'_, ()> {
++        self.commit_gate.lock().unwrap_or_else(|e| e.into_inner())
+     }
+-    if own_set() {
+-        let mut t = tiles();
+-        if !t.failed {
+-            let was_pending = match t.pending.iter().position(|&p| p == h) {
+-                Some(i) => {
+-                    t.pending.swap_remove(i);
+-                    true
++
++    fn try_collect(&self, gpu: &Gpu) {
++        // A concurrent commit picks up pressure that arrived during its driver call.
++        if let Ok(_gate) = self.commit_gate.try_lock() {
++            if !self.lock().retired.is_empty() {
++                self.flush_serialized(gpu);
++            }
++        }
++    }
++
++    fn flush(&self, gpu: &Gpu) {
++        let _gate = self.gate();
++        self.flush_serialized(gpu);
++    }
++
++    fn flush_serialized(&self, gpu: &Gpu) {
++        loop {
++            let mut s = self.lock();
++            let init = self.main() && s.set == 0 && !s.failed;
++            let add = !s.pending.is_empty();
++            if !init && !add && s.retired.is_empty() {
++                return;
++            }
++            let done = submit::done_ticket();
++            if !init && !add && !s.failed {
++                let mut count = 0;
++                let mut bytes = 0;
++                for r in s.retired.iter().filter(|r| r.ticket <= done) {
++                    count += 1;
++                    bytes += r.bytes;
+                 }
+-                None => false,
+-            };
+-            let in_set = t.set != 0 && !was_pending;
+-            match submit::ticket() {
+-                // Still pending: no work reached it (every mapping and
+-                // submission adds what is pending first).
+-                Some(ticket) if !was_pending => {
+-                    // SAFETY: our live object; [`flush`] drops this
+-                    // reference.
+-                    unsafe { (gpu.wm.NSObject_retain)(h) };
+-                    t.retired.push((h, in_set, ticket));
++                if count == 0
++                    || (count < REMOVE_COUNT
++                        && bytes < REMOVE_BYTES
++                        && s.last_commit.is_some_and(|t| t.elapsed() < REMOVE_INTERVAL))
++                {
++                    return;
+                 }
+-                _ => {
+-                    if in_set {
+-                        apply(gpu, &mut t, &[h], false);
++            }
++            let mut remove = Vec::new();
++            // A pending object retired in a now-complete batch need never enter
++            // Metal. A pending object retired in an unfinished batch must enter it.
++            let gone: Vec<_> = s.retired.extract_if(.., |r| r.ticket <= done).collect();
++            for r in &gone {
++                s.retired_bytes -= r.bytes;
++                if let Some(i) = s.pending.iter().position(|&h| h == r.handle) {
++                    s.pending.swap_remove(i);
++                } else if s.set != 0 {
++                    remove.push(r.handle);
++                }
++            }
++            let needs_commit = !s.failed && (init || !s.pending.is_empty() || !remove.is_empty());
++            if needs_commit {
++                let add = std::mem::take(&mut s.pending);
++                let mut set = s.set;
++                s.adding = init || !add.is_empty();
++                self.additions.store(s.adding, Ordering::Release);
++                drop(s);
++                // commit_gate keeps other driver calls out; producers can stage the next batch.
++                let result = self.commit(gpu, &mut set, &add, &remove);
++                s = self.lock();
++                s.adding = false;
++                s.last_commit = Some(Instant::now());
++                if let Err(why) = result {
++                    eprintln!(
++                        "victory-d3d12: could not initialize {} residency set ({why})",
++                        self.name
++                    );
++                    s.failed = true;
++                    if !self.main() {
++                        let mut main = MAIN.lock();
++                        if !main.failed {
++                            main.pending.extend(add);
++                            main.pending.append(&mut s.pending);
++                            MAIN.additions
++                                .store(main.adding || !main.pending.is_empty(), Ordering::Release);
++                        }
++                        main.retired.append(&mut s.retired);
++                        main.retired_bytes += std::mem::take(&mut s.retired_bytes);
++                        MAIN.pressure
++                            .store(main.under_pressure(), Ordering::Release);
++                    }
++                    s.pending.clear();
++                } else {
++                    if self.main() && s.set == 0 {
++                        eprintln!("victory-d3d12: allocations resident through a residency set");
++                        ACTIVE.store(true, Ordering::Release);
+                     }
++                    s.set = set;
+                 }
+             }
+-            return;
++            self.additions
++                .store(!s.pending.is_empty(), Ordering::Release);
++            let bulk = s.under_pressure();
++            self.pressure.store(bulk, Ordering::Release);
++            // Retires could arrive while the set was committing. If the queue is
++            // idle there may never be another Present or completion to collect them.
++            let again =
++                needs_commit && bulk && s.retired.iter().any(|r| r.ticket <= submit::done_ticket());
++            drop(s);
++            for r in gone {
++                r.release(gpu);
++            }
++            if !again {
++                return;
++            }
+         }
+     }
+-    leave(gpu, h);
+-}
+ 
+-/// Adds what is pending to the tiles' set ([`TILES`]), and takes out and
+-/// lets go of what no work still uses (the work up to `done`).
+-fn flush_tiles(gpu: &Gpu, done: u64) {
+-    if !own_set() {
+-        return;
+-    }
+-    let mut t = tiles();
+-    if t.failed || (t.pending.is_empty() && !t.retired.iter().any(|r| r.2 <= done)) {
+-        return;
+-    }
+-    let mut remove = Vec::new();
+-    let mut gone = Vec::new();
+-    t.retired.retain(|&(h, in_set, ticket)| {
+-        if ticket > done {
+-            return true;
+-        }
+-        if in_set {
+-            remove.push(h);
++    fn commit(
++        &self,
++        gpu: &Gpu,
++        set: &mut Handle,
++        add: &[Handle],
++        remove: &[Handle],
++    ) -> Result<(), String> {
++        let start = Instant::now();
++        let result = match gpu.msc {
++            // SAFETY: commit_gate protects the set; retirements keep every detached handle live.
++            Some(msc) => unsafe { msc.residency(gpu.device, gpu.queue, set, add, remove) },
++            None => Err("victorymsc unavailable".into()),
++        };
++        let elapsed = start.elapsed();
++        if elapsed.as_millis() >= 50 {
++            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++            if TOLD.fetch_add(1, Ordering::Relaxed) < 200 {
++                eprintln!(
++                    "victory-d3d12: a commit of {} residency set took {:.1} ms ({} added, {} removed)",
++                    self.name,
++                    elapsed.as_secs_f64() * 1e3,
++                    add.len(),
++                    remove.len()
++                );
++            }
+         }
+-        gone.push(h);
+-        false
+-    });
+-    if !t.pending.is_empty() || !remove.is_empty() {
+-        apply(gpu, &mut t, &remove, false);
+-    }
+-    drop(t);
+-    for h in gone {
+-        // SAFETY: the reference [`leave_tiles`] took, out of the set and of
+-        // any work.
+-        unsafe { (gpu.wm.NSObject_release)(h) };
++
++        result
+     }
+ }
+ 
+-/// `h` joins the set at the next submission.
+-pub(crate) fn add(h: Handle) {
+-    if h != 0 {
+-        state().pending.push(h);
+-        PENDING_ADDS.store(true, Ordering::Release);
+-    }
++/// Whether draws can rely on queue residency instead of declaring resources.
++pub(crate) fn active() -> bool {
++    static OFF: OnceLock<bool> = OnceLock::new();
++    !*OFF.get_or_init(|| std::env::var_os("VICTORY_D3D12_NO_RESIDENCY").is_some())
++        && ACTIVE.load(Ordering::Acquire)
+ }
+ 
+-/// Flushes pending residency-set additions if any were queued since the last
+-/// flush (lock-free fast path when nothing is pending).
+-pub(crate) fn flush_pending(gpu: &Gpu) {
+-    if PENDING_ADDS.load(Ordering::Acquire) {
+-        flush(gpu);
++fn tile_group() -> &'static Group {
++    static OWN: OnceLock<bool> = OnceLock::new();
++    if *OWN.get_or_init(|| std::env::var("VICTORY_D3D12_TILES_OWN_SET").map_or(true, |v| v != "0"))
++    {
++        &TILES
++    } else {
++        &MAIN
+     }
+ }
+ 
+-/// `h` is let go: it leaves the set and is released, once the work sent
+-/// before is done (submissions are not waited for, and Metal keeps no
+-/// object alive that work reaches through argument buffers and the set).
+-/// An object that never joined the set, with the set in use, no work used:
+-/// it goes now.
+-pub(crate) fn release(gpu: &Gpu, h: Handle) {
+-    if h == 0 {
+-        return;
+-    }
+-    let ticket = submit::ticket();
+-    let mut s = state();
+-    let active = s.set != 0 && !s.failed;
+-    let was_pending = match s.pending.iter().position(|&p| p == h) {
+-        Some(i) => {
+-            s.pending.swap_remove(i);
+-            true
+-        }
+-        None => false,
+-    };
+-    let in_set = active && !was_pending;
+-    match ticket {
+-        Some(t) if !(was_pending && active) => s.retired.push((h, in_set, t)),
+-        _ => {
+-            if in_set {
+-                apply(gpu, &mut s, &[h], true);
+-            }
+-            drop(s);
+-            // SAFETY: our object, released once, out of the set and of any
+-            // work.
+-            unsafe { (gpu.wm.NSObject_release)(h) };
+-        }
++/// Hold the set containing the sparse buffer still during a tile mapping.
++pub(crate) fn hold() -> impl Sized {
++    let group = tile_group();
++    let gate = group.gate();
++    if !group.main() && group.lock().failed {
++        drop(gate);
++        MAIN.gate()
++    } else {
++        gate
+     }
+ }
+ 
+-/// `h`, which its maker releases itself (victorymsc's `tiles` calls, which
+-/// release a heap and the buffer over it together), leaves the set as
+-/// [`release`] has it leave: once the work sent before is done. The set's
+-/// reference taken here keeps it alive until then.
+-pub(crate) fn leave(gpu: &Gpu, h: Handle) {
+-    if h == 0 {
+-        return;
+-    }
+-    // SAFETY: our live object; `release` drops this reference.
+-    unsafe { (gpu.wm.NSObject_retain)(h) };
+-    release(gpu, h);
++pub(crate) fn add(h: Handle) {
++    MAIN.add(h);
++}
++
++pub(crate) fn add_tiles(h: Handle) {
++    tile_group().add(h);
++}
++
++pub(crate) fn add_rt(h: Handle) {
++    RT.add(h);
+ }
+ 
+-/// The writable alias `[at, at + len)` (`alias`) is freed once the work
+-/// sent before is done, after the buffer over it (let go before it).
+-pub(crate) fn release_alias(at: usize, len: usize) {
+-    match submit::ticket() {
+-        Some(t) => state().aliases.push((at, len, t)),
+-        None => alias::free(at, len),
++/// A tile owner drops its own reference separately.
++pub(crate) fn leave_tiles(gpu: &Gpu, h: Handle) {
++    if h != 0 {
++        // SAFETY: take a reference for retirement before the tile owner releases its own.
++        unsafe { (gpu.wm.NSObject_retain)(h) };
++        tile_group().retire(
++            gpu,
++            Retired {
++                handle: h,
++                ticket: submit::ticket(),
++                bytes: 0,
++                alias: 0,
++            },
++        );
+     }
+ }
+ 
+-/// Adds what is pending, and lets go of what no work still uses, before
+-/// a submission. Pure-removal `MTLResidencySet` commits (when no new
+-/// allocations are pending) are deferred until at least [`DEFER_REMOVALS`]
+-/// ready allocations accumulate or [`drain`] runs at `Present`, avoiding
+-/// per-submission residency-set commits on the hot submit path.
+-pub(crate) fn flush(gpu: &Gpu) {
+-    flush_inner(gpu, false);
++pub(crate) fn release(gpu: &Gpu, h: Handle) {
++    release_backing(gpu, h, 0, 0);
+ }
+ 
+-/// Drains all retired allocations and aliases whose GPU work has completed,
+-/// called once per frame after `Present`.
+-pub(crate) fn drain(gpu: &Gpu) {
+-    flush_inner(gpu, true);
++pub(crate) fn release_backing(gpu: &Gpu, h: Handle, bytes: u64, alias: usize) {
++    MAIN.retire(
++        gpu,
++        Retired {
++            handle: h,
++            ticket: submit::ticket(),
++            bytes,
++            alias,
++        },
++    );
+ }
+ 
+-fn flush_inner(gpu: &Gpu, force_remove: bool) {
+-    let done = submit::done_ticket();
+-    flush_tiles(gpu, done);
+-    let mut s = state();
+-    let needs_add = !s.failed && (s.set == 0 || !s.pending.is_empty());
+-    let mut ready_in_set = 0usize;
+-    let mut ready_other = 0usize;
+-    for &(_, in_set, t) in &s.retired {
+-        if t <= done {
+-            if in_set {
+-                ready_in_set += 1;
+-            } else {
+-                ready_other += 1;
+-            }
+-        }
+-    }
+-    let do_remove = ready_in_set > 0
+-        && (needs_add || force_remove || s.failed || ready_in_set >= DEFER_REMOVALS);
+-    let any_ready_aliases =
+-        !do_remove && ready_in_set == 0 && s.aliases.iter().any(|&(_, _, t)| t <= done);
+-    if !needs_add && !do_remove && ready_other == 0 && !any_ready_aliases {
+-        return;
+-    }
++pub(crate) fn release_rt(gpu: &Gpu, h: Handle, bytes: u64) {
++    RT.retire(
++        gpu,
++        Retired {
++            handle: h,
++            ticket: submit::ticket(),
++            bytes,
++            alias: 0,
++        },
++    );
++}
+ 
+-    let mut ready_release = Vec::new();
+-    let mut remove = Vec::new();
+-    if do_remove || ready_other > 0 {
+-        let mut keep = Vec::with_capacity(s.retired.len());
+-        for item in s.retired.drain(..) {
+-            if item.2 <= done && (do_remove || !item.1) {
+-                if item.1 {
+-                    remove.push(item.0);
+-                }
+-                ready_release.push(item.0);
+-            } else {
+-                keep.push(item);
+-            }
++/// Flush specialized sets first so an unsupported set can fall back to MAIN.
++pub(crate) fn flush(gpu: &Gpu) {
++    for group in [&RT, &TILES, &MAIN] {
++        let initialize = group.main() && !ACTIVE.load(Ordering::Acquire);
++        if initialize || group.additions.load(Ordering::Acquire) {
++            group.flush(gpu);
++        } else {
++            group.try_collect(gpu);
+         }
+-        s.retired = keep;
+     }
++}
+ 
+-    if !s.failed && (needs_add || !remove.is_empty()) {
+-        apply(gpu, &mut s, &remove, true);
++/// Present only collects retirements. A driver commit already in progress
++/// will publish its changes before the next dependent command-buffer commit.
++pub(crate) fn collect(gpu: &Gpu) {
++    for group in [&RT, &TILES, &MAIN] {
++        group.try_collect(gpu);
+     }
++}
+ 
+-    // Aliases must only be freed after the buffers over them have been
+-    // released: skip freeing aliases when ready in-set buffers were deferred.
+-    let mut ready_aliases = Vec::new();
+-    if (do_remove || ready_in_set == 0) && !s.aliases.is_empty() {
+-        let mut keep = Vec::with_capacity(s.aliases.len());
+-        for item in s.aliases.drain(..) {
+-            if item.2 <= done {
+-                ready_aliases.push((item.0, item.1));
+-            } else {
+-                keep.push(item);
+-            }
++/// Late allocations made while encoding must be resident at command-buffer commit.
++pub(crate) fn flush_pending(gpu: &Gpu) {
++    for group in [&RT, &TILES, &MAIN] {
++        if group.additions.load(Ordering::Acquire) {
++            group.flush(gpu);
+         }
+-        s.aliases = keep;
+-    }
+-    drop(s);
+-    for h in ready_release {
+-        // SAFETY: our object, released once, out of the set and of any work.
+-        unsafe { (gpu.wm.NSObject_release)(h) };
+-    }
+-    // After the buffers over them.
+-    for (at, len) in ready_aliases {
+-        alias::free(at, len);
+     }
+ }
+ 
+-/// Commits of a residency set that took this long are told (the first 200).
+-const SLOW_COMMIT_MS: u128 = 50;
+-
+-/// Commits `s`'s pending additions and `remove` to its set: the one set
+-/// (`main`) or the tiles' ([`TILES`]), made first if need be.
+-fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle], main: bool) {
+-    let Some(msc) = gpu.msc else {
+-        s.failed = true;
+-        if main {
+-            PENDING_ADDS.store(false, Ordering::Release);
+-            ACTIVE.store(false, Ordering::Release);
+-        } else {
+-            let add = std::mem::take(&mut s.pending);
+-            if !add.is_empty() {
+-                state().pending.extend(add);
+-                PENDING_ADDS.store(true, Ordering::Release);
+-            }
++/// Bulk retirements from the final in-flight batch can become ready after
++/// the last Present. Only touch sets under pressure, without the queue lock.
++pub(crate) fn collect_pressure(gpu: &Gpu) {
++    for group in [&RT, &MAIN] {
++        if group.pressure.load(Ordering::Acquire) {
++            group.flush(gpu);
+         }
+-        return;
+-    };
+-    let add = std::mem::take(&mut s.pending);
+-    if main {
+-        PENDING_ADDS.store(false, Ordering::Release);
+-    }
+-    let first = s.set == 0;
+-    let started = std::time::Instant::now();
+-    // SAFETY: our device, queue and set; the allocations are live (a
+-    // removal comes before its release).
+-    let done = unsafe { msc.residency(gpu.device, gpu.queue, &mut s.set, &add, remove) };
+-    let took = started.elapsed();
+-    if took.as_millis() >= SLOW_COMMIT_MS {
+-        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+-        if TOLD.fetch_add(1, Ordering::Relaxed) < 200 {
+-            eprintln!(
+-                "victory-d3d12: a commit of {} residency set took {:.1} ms ({} added, {} removed)",
+-                if main { "the" } else { "the tiles'" },
+-                took.as_secs_f64() * 1e3,
+-                add.len(),
+-                remove.len()
+-            );
+-        }
+-    }
+-    if !main {
+-        if let Err(why) = done {
+-            // Only the making of the set fails: what it was to hold joins
+-            // the one set instead, as does what comes later.
+-            eprintln!(
+-                "victory-d3d12: no residency set for heaps and sparse buffers ({why}); they join the one set"
+-            );
+-            s.failed = true;
+-            if !add.is_empty() {
+-                state().pending.extend(add);
+-                PENDING_ADDS.store(true, Ordering::Release);
+-            }
+-        }
+-        return;
+-    }
+-    if first && done.is_ok() {
+-        tracing::info!("victory-d3d12: allocations resident through a residency set");
+-        eprintln!("victory-d3d12: allocations resident through a residency set");
+-    }
+-    if let Err(why) = done {
+-        eprintln!("victory-d3d12: no residency set ({why}); draws declare what they use");
+-        s.failed = true;
+     }
+-    ACTIVE.store(s.set != 0 && !s.failed, Ordering::Release);
+ }
+diff --git a/crates/victory-d3d12/src/resource.rs b/crates/victory-d3d12/src/resource.rs
+index 4eff48ff5200ae27798319e02779372ba0605d55..6fe5624d19018803767cf20db34d9972a80edec5 100644
+--- a/crates/victory-d3d12/src/resource.rs
++++ b/crates/victory-d3d12/src/resource.rs
+@@ -121,7 +121,7 @@ pub(crate) fn allocation(gpu: &Gpu, desc: &D3D12_RESOURCE_DESC) -> Option<(u64,
+         q.mips = mips;
+         q.samples = desc.SampleDesc.Count.max(1);
+         q.usage = info.bits >> 24;
+-        q.options = victory_metal::STORAGE_PRIVATE | victory_metal::HAZARD_TRACKED;
++        q.options = victory_metal::PLACEMENT_OPTIONS;
+     }
+     // SAFETY: our live device.
+     let metal = gpu.msc.and_then(|m| unsafe { m.size_and_align(&mut q) });
+@@ -262,8 +262,24 @@ impl Drop for Resource {
+         let kept =
+             self.buffer != 0 && recycle::give(self.buffer, self.gpu, self.cpu, self.desc.Width);
+         if let Some(g) = gpu() {
+-            for h in [if kept { 0 } else { self.buffer }, self.texture] {
+-                residency::release(g, h);
++            if !kept && self.buffer != 0 {
++                residency::release_backing(g, self.buffer, self.desc.Width, 0);
++            }
++            if self.texture != 0 {
++                // A placed texture's backing is counted once when its heap retires.
++                // Use the base level of a committed texture as a cheap lower bound.
++                let bytes = if self.placed_heap.is_none()
++                    && let Some(f) = formats::of_resource(&self.desc)
++                {
++                    self.desc.Width.div_ceil(u64::from(f.block))
++                        * u64::from(self.desc.Height.div_ceil(f.block))
++                        * u64::from(self.desc.DepthOrArraySize)
++                        * u64::from(self.desc.SampleDesc.Count)
++                        * u64::from(f.bytes)
++                } else {
++                    0
++                };
++                residency::release_backing(g, self.texture, bytes, 0);
+             }
+         }
+     }
+diff --git a/crates/victory-d3d12/src/rt.rs b/crates/victory-d3d12/src/rt.rs
+index 269d5e5d5520620a3aba091fc33fd3fcf3a8dd83..2dcf5158976b853f713fa855fe3ed76bdb64c76a 100644
+--- a/crates/victory-d3d12/src/rt.rs
++++ b/crates/victory-d3d12/src/rt.rs
+@@ -20,7 +20,7 @@
+ //!   `MTLResourceID` via a power-of-2 open-addressed GPU hash table placed in `batch.arena`.
+ //! - Controlled by `VICTORY_D3D12_RT` (default on when `[MTLDevice supportsRaytracing]`; `0` disables).
+ 
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, VecDeque};
+ use std::ffi::CStr;
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Mutex, OnceLock};
+@@ -395,15 +395,23 @@ struct RtWriteU64Args {
+ 
+ const _: () = assert!(size_of::<RtWriteU64Args>() == 16);
+ 
++#[derive(Clone, Copy)]
++struct CompactedSlot {
++    slab: usize,
++    index: u32,
++    /// Batch that last encoded a GPU write into this shared slot.
++    written: u64,
++}
++
+ /// A 64 KiB shared Metal buffer holding 8,192 8-byte compacted-size slots.
+ struct CompactedSlab {
+     buffer: Handle,
+     cpu: *mut u8,
+-    free_slots: Vec<u32>,
++    free_slots: VecDeque<CompactedSlot>,
+     next_slot: u32,
+ }
+ 
+-// SAFETY: `cpu` is a persistent Metal shared buffer mapping accessed only via atomics / under `STATE`.
++// SAFETY: the RT mutex protects the mapping and a completed ticket gates each CPU read.
+ unsafe impl Send for CompactedSlab {}
+ 
+ /// One live Metal acceleration structure mapped to a D3D12 GPU VA (`dest_va`).
+@@ -413,19 +421,33 @@ struct AccelEntry {
+     alloc_size: u64,
+     usage: u64,
+     top: bool,
++    /// First TLAS build that could capture this BLAS, or the TLAS's own snapshot (0 for empty).
++    epoch: u64,
+     /// Per-geometry triangle counts for BLAS refit topology compatibility checks.
+     geom_sig: Vec<u32>,
+-    /// Optional `(slab_index, slot_index)` where Metal wrote the compacted byte size.
+-    compacted_slot: Option<(usize, u32)>,
++    /// Shared slot holding this build’s GPU-written compacted byte size.
++    compacted_slot: Option<CompactedSlot>,
+     /// Per-TLAS `uint32_t[]` `InstanceContributionToHitGroupIndex` buffer (`0` for BLAS).
+     contrib_buf: Handle,
+     contrib_gpu: u64,
+     contrib_cap: u32,
+ }
+ 
++/// A removed BLAS may still be reachable through a live indirect TLAS or one of its copies.
++struct RetiredBlas {
++    handle: Handle,
++    bytes: u64,
++    first: u64,
++    last: u64,
++}
++
+ #[derive(Default)]
+ struct RtState {
+     as_map: BTreeMap<u64, AccelEntry>,
++    tlas_epoch: u64,
++    /// Nonempty TLAS snapshots, including clone/compact destinations.
++    snapshots: BTreeMap<u64, usize>,
++    retired_blas: Vec<RetiredBlas>,
+     /// Reusable private scratch buffer for BLAS/TLAS builds and refits.
+     scratch_buf: Handle,
+     scratch_cap: u64,
+@@ -454,6 +476,9 @@ struct RtState {
+ 
+ static STATE: Mutex<RtState> = Mutex::new(RtState {
+     as_map: BTreeMap::new(),
++    tlas_epoch: 0,
++    snapshots: BTreeMap::new(),
++    retired_blas: Vec::new(),
+     scratch_buf: 0,
+     scratch_cap: 0,
+     staging_buf: 0,
+@@ -497,7 +522,6 @@ fn pso_write_u64(gpu: &Gpu) -> Option<Handle> {
+ impl RtState {
+     fn ensure_private_buf(
+         gpu: &Gpu,
+-        batch: &mut Batch,
+         slot: &mut Handle,
+         cap: &mut u64,
+         need: u64,
+@@ -506,13 +530,13 @@ impl RtState {
+         if *slot != 0 && *cap >= need {
+             return Some(*slot);
+         }
+-        let alloc = need.next_power_of_two().max(64 << 10);
++        let alloc = need.checked_next_power_of_two()?.max(64 << 10);
+         let (buf, _, _) = gpu
+             .wm
+             .new_buffer(gpu.device, alloc, victory_metal::STORAGE_PRIVATE)?;
+-        residency::add(buf);
++        residency::add_rt(buf);
+         if *slot != 0 {
+-            batch.retire_resident(*slot);
++            residency::release_rt(gpu, *slot, *cap);
+         }
+         *slot = buf;
+         *cap = alloc;
+@@ -526,7 +550,7 @@ impl RtState {
+         let (buf, _, _) = gpu
+             .wm
+             .new_buffer(gpu.device, 256, victory_metal::STORAGE_PRIVATE)?;
+-        residency::add(buf);
++        residency::add_rt(buf);
+         self.count_buf = buf;
+         Some(buf)
+     }
+@@ -540,78 +564,122 @@ impl RtState {
+             .new_buffer(gpu.device, 256, victory_metal::STORAGE_SHARED)?;
+         // SAFETY: freshly allocated 256+ byte shared buffer.
+         unsafe { std::ptr::write_bytes(cpu, 0, 256) };
+-        residency::add(buf);
++        residency::add_rt(buf);
+         self.dummy_buf = buf;
+         Some(buf)
+     }
+ 
+-    fn alloc_compacted_slot(&mut self, gpu: &Gpu) -> Option<((usize, u32), Handle, u64)> {
++    fn compacted_output(
++        &mut self,
++        gpu: &Gpu,
++        existing: Option<CompactedSlot>,
++    ) -> Option<(CompactedSlot, Handle, u64)> {
++        let written = submit::ticket();
++        if let Some(old) = existing {
++            // Rewriting the same entry stays in GPU fence order. The CPU may
++            // use the new value only after this write has completed.
++            let slot = CompactedSlot { written, ..old };
++            return Some((
++                slot,
++                self.compacted_slabs[slot.slab].buffer,
++                u64::from(slot.index) * 8,
++            ));
++        }
++        let done = submit::done_ticket();
+         for (idx, slab) in self.compacted_slabs.iter_mut().enumerate() {
+-            let slot = if let Some(s) = slab.free_slots.pop() {
+-                Some(s)
++            let index = if slab.free_slots.front().is_some_and(|s| s.written <= done) {
++                slab.free_slots.pop_front().unwrap().index
+             } else if slab.next_slot < COMPACTED_SLAB_SLOTS {
+-                let s = slab.next_slot;
++                let index = slab.next_slot;
+                 slab.next_slot += 1;
+-                Some(s)
++                index
+             } else {
+-                None
++                continue;
+             };
+-            if let Some(s) = slot {
+-                let off = u64::from(s) * 8;
+-                // SAFETY: `off + 8 <= COMPACTED_SLAB_BYTES`.
+-                unsafe {
+-                    let atom = &*(slab.cpu.add(off as usize) as *const AtomicU64);
+-                    atom.store(0, Ordering::Release);
+-                }
+-                return Some(((idx, s), slab.buffer, off));
+-            }
++            let slot = CompactedSlot {
++                slab: idx,
++                index,
++                written,
++            };
++            return Some((slot, slab.buffer, u64::from(index) * 8));
+         }
+-        let (buffer, _, cpu) =
+-            gpu.wm
+-                .new_buffer(gpu.device, COMPACTED_SLAB_BYTES, victory_metal::STORAGE_SHARED)?;
+-        // SAFETY: fresh shared slab buffer.
+-        unsafe { std::ptr::write_bytes(cpu, 0, COMPACTED_SLAB_BYTES as usize) };
+-        residency::add(buffer);
+-        let idx = self.compacted_slabs.len();
++        let (buffer, _, cpu) = gpu.wm.new_buffer(
++            gpu.device,
++            COMPACTED_SLAB_BYTES,
++            victory_metal::STORAGE_SHARED,
++        )?;
++        residency::add_rt(buffer);
++        let slot = CompactedSlot {
++            slab: self.compacted_slabs.len(),
++            index: 0,
++            written,
++        };
+         self.compacted_slabs.push(CompactedSlab {
+             buffer,
+             cpu,
+-            free_slots: Vec::new(),
++            free_slots: VecDeque::new(),
+             next_slot: 1,
+         });
+-        Some(((idx, 0), buffer, 0))
++        Some((slot, buffer, 0))
+     }
+ 
+-    fn compacted_slot_location(&self, slot: (usize, u32)) -> Option<(Handle, u64)> {
+-        let slab = self.compacted_slabs.get(slot.0)?;
+-        Some((slab.buffer, u64::from(slot.1) * 8))
+-    }
+-
+-    fn read_compacted_size(&self, slot: (usize, u32)) -> u64 {
+-        let Some(slab) = self.compacted_slabs.get(slot.0) else {
+-            return 0;
+-        };
+-        let off = (slot.1 as usize) * 8;
+-        // SAFETY: `off + 8 <= COMPACTED_SLAB_BYTES`, 8-byte aligned.
+-        unsafe { (&*(slab.cpu.add(off) as *const AtomicU64)).load(Ordering::Acquire) }
++    fn read_compacted_size(&self, slot: CompactedSlot) -> u64 {
++        if slot.written > submit::done_ticket() {
++            return 0; // Copy into a full-sized AS when its compacted size is still on the GPU.
++        }
++        let slab = &self.compacted_slabs[slot.slab];
++        // SAFETY: the GPU completed this slot's latest write. The RT lock excludes reuse.
++        unsafe { slab.cpu.cast::<u64>().add(slot.index as usize).read() }
+     }
+ 
+-    fn free_compacted_slot(&mut self, slot: Option<(usize, u32)>) {
+-        if let Some((idx, s)) = slot
+-            && let Some(slab) = self.compacted_slabs.get_mut(idx)
+-        {
+-            slab.free_slots.push(s);
++    fn free_compacted_slot(&mut self, slot: Option<CompactedSlot>) {
++        if let Some(slot) = slot {
++            self.compacted_slabs[slot.slab].free_slots.push_back(slot);
+         }
+     }
+ 
+-    fn retire_entry(&mut self, batch: &mut Batch, entry: AccelEntry) {
+-        if entry.mtl_as != 0 {
+-            batch.retire_resident(entry.mtl_as);
++    fn release_snapshot(&mut self, gpu: &Gpu, epoch: u64) {
++        if epoch == 0 {
++            return;
+         }
+-        if entry.contrib_buf != 0 {
+-            batch.retire_resident(entry.contrib_buf);
++        let count = self.snapshots.get_mut(&epoch).expect("live TLAS snapshot");
++        *count -= 1;
++        if *count != 0 {
++            return;
+         }
++        self.snapshots.remove(&epoch);
++        // Instance descriptors were converted on the GPU. Without a CPU readback,
++        // any BLAS visible when a surviving snapshot was built may be referenced.
++        self.retired_blas.retain(|b| {
++            if self.snapshots.range(b.first..=b.last).next().is_some() {
++                return true;
++            }
++            // Also cover all GPU work already encoded against the outgoing TLAS.
++            residency::release_rt(gpu, b.handle, b.bytes);
++            false
++        });
++    }
++
++    fn retire_entry(&mut self, gpu: &Gpu, entry: AccelEntry) {
+         self.free_compacted_slot(entry.compacted_slot);
++        residency::release_rt(gpu, entry.contrib_buf, u64::from(entry.contrib_cap) * 4);
++        if entry.top {
++            self.release_snapshot(gpu, entry.epoch);
++        } else {
++            self.blas_map_gen = self.blas_map_gen.wrapping_add(1);
++            if entry.epoch <= self.tlas_epoch
++                && self.snapshots.range(entry.epoch..=self.tlas_epoch).next().is_some()
++            {
++                self.retired_blas.push(RetiredBlas {
++                    handle: entry.mtl_as,
++                    bytes: entry.alloc_size,
++                    first: entry.epoch,
++                    last: self.tlas_epoch,
++                });
++                return;
++            }
++        }
++        residency::release_rt(gpu, entry.mtl_as, entry.alloc_size);
+     }
+ 
+     /// Rebuilds the cached CPU open-addressed BLAS VA -> `MTLResourceID` hash table
+@@ -847,6 +915,26 @@ pub(crate) fn exec_build(batch: &mut Batch, cmd: &BuildCmd) {
+     }
+ }
+ 
++/// Metal requires the offset to be a multiple of both the vertex stride and four.
++fn staged_vertex_range(
++    cursor: u64,
++    available: u64,
++    count: u32,
++    stride: u64,
++    element: u64,
++) -> Option<std::ops::Range<u64>> {
++    let alignment = match stride % 4 {
++        0 => stride,
++        2 => stride.checked_mul(2)?,
++        _ => stride.checked_mul(4)?,
++    };
++    let start = cursor.checked_next_multiple_of(alignment)?;
++    let len = u64::from(count.checked_sub(1)?)
++        .checked_mul(stride)?
++        .checked_add(element)?;
++    (len <= available).then_some(start..start.checked_add(len)?)
++}
++
+ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+     let mut guard = rt_state();
+     let s: &mut RtState = &mut guard;
+@@ -888,45 +976,48 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+         } else {
+             elem_bytes
+         };
+-        let (index_buf, index_off, index_type, tri_count) =
+-            if g.index_count > 0 && g.index_format != DXGI_FORMAT_UNKNOWN {
+-                let itype = match g.index_format {
+-                    DXGI_FORMAT_R16_UINT => 0u32,
+-                    DXGI_FORMAT_R32_UINT => 1u32,
+-                    other => {
+-                        log_error("build_blas", &format!("unsupported index format {other:?}"));
+-                        return;
+-                    }
+-                };
+-                if let Some((ib, ioff)) = (g.index_va != 0).then(|| buffer_span(g.index_va)).flatten()
+-                {
+-                    (ib, ioff, itype, g.index_count / 3)
+-                } else {
+-                    (0, 0, itype, 0)
++        let (index_buf, index_off, index_type, tri_count) = if g.index_count > 0
++            && g.index_format != DXGI_FORMAT_UNKNOWN
++        {
++            let itype = match g.index_format {
++                DXGI_FORMAT_R16_UINT => 0u32,
++                DXGI_FORMAT_R32_UINT => 1u32,
++                other => {
++                    log_error("build_blas", &format!("unsupported index format {other:?}"));
++                    return;
+                 }
+-            } else {
+-                (0, 0, 0, g.vertex_count / 3)
+             };
++            if let Some((ib, ioff)) = (g.index_va != 0).then(|| buffer_span(g.index_va)).flatten() {
++                (ib, ioff, itype, g.index_count / 3)
++            } else {
++                (0, 0, itype, 0)
++            }
++        } else {
++            (0, 0, 0, g.vertex_count / 3)
++        };
+ 
+-        let (mut vbuf, mut voff) = if g.vertex_va != 0 && tri_count > 0 {
++        let (vbuf, voff) = if g.vertex_va != 0 && tri_count > 0 {
+             if let Some((vb, vo, vlen)) = buffer_span_len(g.vertex_va) {
+                 if stride > 0 && (vo % stride != 0 || vo % 4 != 0) {
+-                    let align = stride.max(16);
+-                    let dst_off = stage_cursor.next_multiple_of(align);
+-                    let need_verts = u64::from(g.vertex_count).max(u64::from(tri_count) * 3);
+-                    let copy_len = need_verts
+-                        .saturating_mul(stride)
+-                        .min(vlen.saturating_sub(vo));
+-                    if copy_len > 0 {
+-                        stage_cursor = dst_off + copy_len;
+-                        stages.push(StageCopy {
+-                            geom_idx: idx,
+-                            src_buf: vb,
+-                            src_off: vo,
+-                            dst_off,
+-                            len: copy_len,
+-                        });
+-                    }
++                    let Some(range) = staged_vertex_range(
++                        stage_cursor,
++                        vlen - vo,
++                        g.vertex_count,
++                        stride,
++                        elem_bytes,
++                    ) else {
++                        log_error("build_blas", "invalid vertex staging range");
++                        return;
++                    };
++                    let dst_off = range.start;
++                    stage_cursor = range.end;
++                    stages.push(StageCopy {
++                        geom_idx: idx,
++                        src_buf: vb,
++                        src_off: vo,
++                        dst_off,
++                        len: range.end - dst_off,
++                    });
+                     (0, dst_off) // patched to `staging_buf` once allocated below
+                 } else {
+                     (vb, vo)
+@@ -937,10 +1028,6 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+         } else {
+             (dummy_buf, 0)
+         };
+-        if vbuf == 0 && stages.last().is_none_or(|st| st.geom_idx != idx) {
+-            vbuf = dummy_buf;
+-            voff = 0;
+-        }
+ 
+         let (tbuf, toff) = if g.transform_va != 0 && tri_count > 0 {
+             buffer_span(g.transform_va).unwrap_or((0, 0))
+@@ -953,7 +1040,7 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+         mtl_geoms.push(RtGeometryDesc {
+             vertex_buffer: vbuf,
+             vertex_buffer_offset: voff,
+-            vertex_stride: stride.max(4),
++            vertex_stride: stride,
+             index_buffer: if tri_count > 0 { index_buf } else { 0 },
+             index_buffer_offset: if tri_count > 0 { index_off } else { 0 },
+             transform_buffer: tbuf,
+@@ -967,13 +1054,9 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+ 
+     // Stage any misaligned vertex buffers into `staging_buf` before building the BLAS.
+     if !stages.is_empty() {
+-        let Some(sbuf) = RtState::ensure_private_buf(
+-            gpu,
+-            batch,
+-            &mut s.staging_buf,
+-            &mut s.staging_cap,
+-            stage_cursor,
+-        ) else {
++        let Some(sbuf) =
++            RtState::ensure_private_buf(gpu, &mut s.staging_buf, &mut s.staging_cap, stage_cursor)
++        else {
+             log_error("build_blas", "failed to allocate vertex staging buffer");
+             return;
+         };
+@@ -1024,13 +1107,9 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+         sizes.build_scratch
+     }
+     .max(256);
+-    let Some(scratch_buf) = RtState::ensure_private_buf(
+-        gpu,
+-        batch,
+-        &mut s.scratch_buf,
+-        &mut s.scratch_cap,
+-        need_scratch,
+-    ) else {
++    let Some(scratch_buf) =
++        RtState::ensure_private_buf(gpu, &mut s.scratch_buf, &mut s.scratch_cap, need_scratch)
++    else {
+         log_error("build_blas", "failed to allocate RT scratch buffer");
+         return;
+     };
+@@ -1049,7 +1128,7 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+         // SAFETY: `gpu.device` is live.
+         match unsafe { msc.rt_create_as(gpu.device, sizes.as_size) } {
+             Ok((h, actual, rid)) => {
+-                residency::add(h);
++                residency::add_rt(h);
+                 (h, rid, actual, false)
+             }
+             Err(e) => {
+@@ -1064,18 +1143,11 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+     let existing_slot = reused
+         .then(|| s.as_map.get(&cmd.dest_va).and_then(|e| e.compacted_slot))
+         .flatten();
+-    let (compacted_slot, post_buf, post_off) = if want_compact_slot {
+-        if let Some(slot) = existing_slot
+-            && let Some((b, o)) = s.compacted_slot_location(slot)
+-        {
+-            (Some(slot), b, o)
+-        } else if let Some((slot, b, o)) = s.alloc_compacted_slot(gpu) {
+-            (Some(slot), b, o)
+-        } else {
+-            (None, 0, 0)
+-        }
++    let (compacted_slot, post_buf, post_off) = if want_compact_slot || existing_slot.is_some() {
++        s.compacted_output(gpu, existing_slot)
++            .map_or((None, 0, 0), |(slot, b, off)| (Some(slot), b, off))
+     } else {
+-        (existing_slot, 0, 0)
++        (None, 0, 0)
+     };
+ 
+     let source_as = refit_src.unwrap_or(0);
+@@ -1109,7 +1181,7 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+     if let Some(err) = build_res.into_inner() {
+         log_error("rt_build_blas", &err);
+         if !reused {
+-            batch.retire_resident(dest_as);
++            residency::release_rt(gpu, dest_as, dest_alloc);
+         }
+         if existing_slot.is_none() {
+             s.free_compacted_slot(compacted_slot);
+@@ -1132,6 +1204,7 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+                 alloc_size: dest_alloc,
+                 usage,
+                 top: false,
++                epoch: s.tlas_epoch + 1,
+                 geom_sig,
+                 compacted_slot,
+                 contrib_buf: 0,
+@@ -1139,7 +1212,7 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+                 contrib_cap: 0,
+             },
+         ) {
+-            s.retire_entry(batch, old);
++            s.retire_entry(gpu, old);
+         }
+         s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
+         LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
+@@ -1160,109 +1233,29 @@ fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+     }
+ }
+ 
+-fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+-    let mut guard = rt_state();
+-    let s: &mut RtState = &mut guard;
+-    // Always perform a full indirect TLAS build (fast on Apple Silicon, avoids Metal TLAS refit
+-    // topology restrictions when instance counts or BLAS bindings change between frames).
+-    let usage = d3d12_flags_to_mtl_usage(cmd.flags & !0x01, cmd.instance_count > 16_384);
+-    // SAFETY: `gpu.device` is live.
+-    let sizes =
+-        match unsafe { msc.rt_prebuild_sizes(gpu.device, true, usage, &[], cmd.instance_count) } {
+-            Ok(sz) => sz,
+-            Err(e) => {
+-                log_error("prebuild_tlas", &e);
+-                return;
+-            }
+-        };
+-
+-    let Some(scratch_buf) = RtState::ensure_private_buf(
+-        gpu,
+-        batch,
+-        &mut s.scratch_buf,
+-        &mut s.scratch_cap,
+-        sizes.build_scratch.max(256),
+-    ) else {
+-        log_error("build_tlas", "failed to allocate TLAS scratch buffer");
+-        return;
+-    };
+-
+-    let can_reuse = s.as_map.get(&cmd.dest_va).is_some_and(|e| {
+-        e.top
+-            && e.alloc_size >= sizes.as_size
+-            && e.alloc_size <= sizes.as_size.saturating_mul(2).max(4096)
+-    });
+-    let (dest_as, dest_rid, dest_alloc, reused) = if can_reuse {
+-        let e = s.as_map.get(&cmd.dest_va).expect("checked above");
+-        (e.mtl_as, e.resource_id, e.alloc_size, true)
+-    } else {
+-        // SAFETY: `gpu.device` is live.
+-        match unsafe { msc.rt_create_as(gpu.device, sizes.as_size) } {
+-            Ok((h, actual, rid)) => {
+-                residency::add(h);
+-                (h, rid, actual, false)
+-            }
+-            Err(e) => {
+-                log_error("create_tlas", &e);
+-                return;
+-            }
+-        }
+-    };
+-
+-    // Per-TLAS `InstanceContributionToHitGroupIndex` buffer (read by RayQuery shaders via header).
+-    let need_contribs = cmd.instance_count.max(1);
+-    let existing_contrib = s
+-        .as_map
+-        .get(&cmd.dest_va)
+-        .filter(|e| e.top && e.contrib_buf != 0 && e.contrib_cap >= need_contribs)
+-        .map(|e| (e.contrib_buf, e.contrib_gpu, e.contrib_cap));
+-    let (contrib_buf, contrib_gpu, contrib_cap, reused_contrib) =
+-        if let Some((b, g, c)) = existing_contrib {
+-            (b, g, c, true)
+-        } else {
+-            let cap = need_contribs.next_power_of_two().max(64);
+-            let bytes = (u64::from(cap) * 4).next_multiple_of(256);
+-            let Some((b, g, _)) =
+-                gpu.wm
+-                    .new_buffer(gpu.device, bytes, victory_metal::STORAGE_PRIVATE)
+-            else {
+-                log_error("build_tlas", "failed to allocate TLAS contrib buffer");
+-                if !reused {
+-                    batch.retire_resident(dest_as);
+-                }
+-                return;
+-            };
+-            residency::add(b);
+-            (b, g, cap, false)
+-        };
+-
+-    // Encode GPU instance conversion + 64-byte IRRaytracingAccelerationStructureGPUHeader write.
+-    let (inst_buf, count_buf) = if cmd.instance_count > 0 {
++fn encode_instances(
++    s: &mut RtState,
++    batch: &mut Batch,
++    cmd: &BuildCmd,
++    dest_rid: u64,
++    contrib_buf: Handle,
++    contrib_gpu: u64,
++) -> Option<(Handle, Handle)> {
++    let gpu = batch.gpu;
++    if cmd.instance_count > 0 {
+         let inst_bytes = u64::from(cmd.instance_count) * INDIRECT_INSTANCE_BYTES;
+         let Some(ibuf) =
+-            RtState::ensure_private_buf(gpu, batch, &mut s.inst_buf, &mut s.inst_cap, inst_bytes)
++            RtState::ensure_private_buf(gpu, &mut s.inst_buf, &mut s.inst_cap, inst_bytes)
+         else {
+             log_error("build_tlas", "failed to allocate indirect instance buffer");
+-            if !reused {
+-                batch.retire_resident(dest_as);
+-            }
+-            if !reused_contrib {
+-                batch.retire_resident(contrib_buf);
+-            }
+-            return;
++            return None;
+         };
+         let Some(cbuf) = s.ensure_count_buf(gpu) else {
+             log_error("build_tlas", "failed to allocate instance count buffer");
+-            if !reused {
+-                batch.retire_resident(dest_as);
+-            }
+-            if !reused_contrib {
+-                batch.retire_resident(contrib_buf);
+-            }
+-            return;
++            return None;
+         };
+         let Some(dummy_buf) = s.ensure_dummy_buf(gpu) else {
+-            return;
++            return None;
+         };
+         let (src_buf, src_off, has_src) =
+             if let Some((b, o)) = (cmd.instance_descs_va != 0).then(|| buffer_span(cmd.instance_descs_va)).flatten() {
+@@ -1275,19 +1268,16 @@ fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+                 "build_tlas",
+                 &format!("no buffer for TLAS dest_va {:#x}", cmd.dest_va),
+             );
+-            if !reused {
+-                batch.retire_resident(dest_as);
+-            }
+-            if !reused_contrib {
+-                batch.retire_resident(contrib_buf);
+-            }
+-            return;
++            return None;
+         };
+         let (hash_entries, hash_mask) = s.blas_hash_table();
+         let hash_bytes = (hash_entries.len() * size_of::<BlasMapEntry>()) as u64;
+         let Some((map_buf, map_off, map_cpu)) = batch.arena.take(gpu, hash_bytes) else {
+-            log_error("build_tlas", "failed to allocate batch arena for BLAS hash table");
+-            return;
++            log_error(
++                "build_tlas",
++                "failed to allocate batch arena for BLAS hash table",
++            );
++            return None;
+         };
+         // SAFETY: `map_cpu` has at least `hash_bytes` bytes from `batch.arena`.
+         unsafe {
+@@ -1300,7 +1290,7 @@ fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+         let Some((args_buf, args_off, args_cpu)) =
+             batch.arena.take(gpu, size_of::<RtConvertArgs>() as u64)
+         else {
+-            return;
++            return None;
+         };
+         // SAFETY: `args_cpu` has at least 32 bytes from `batch.arena`.
+         unsafe {
+@@ -1316,7 +1306,7 @@ fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+                 });
+         }
+         let Some(pso) = pso_convert_instances(gpu) else {
+-            return;
++            return None;
+         };
+         let groups = u64::from(cmd.instance_count).div_ceil(64).max(1);
+         batch.encode_compute_helper(|chain, before| {
+@@ -1387,29 +1377,111 @@ fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+             });
+         });
+         batch.helper_wrote = true;
+-        (ibuf, cbuf)
++        Some((ibuf, cbuf))
+     } else {
+         // Empty TLAS (`instance_count == 0`): write header directly, build 0-instance TLAS.
+         dispatch_write_header(batch, cmd.dest_va, dest_rid, contrib_gpu);
+-        (0, 0)
++        // Metal validation requires a descriptor buffer even for a direct TLAS with zero instances.
++        Some((s.ensure_dummy_buf(gpu)?, 0))
++    }
++}
++
++fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
++    let mut guard = rt_state();
++    let s: &mut RtState = &mut guard;
++    // Always perform a full indirect TLAS build (fast on Apple Silicon, avoids Metal TLAS refit
++    // topology restrictions when instance counts or BLAS bindings change between frames).
++    let usage = d3d12_flags_to_mtl_usage(cmd.flags & !0x01, cmd.instance_count > 16_384);
++    // SAFETY: `gpu.device` is live.
++    let sizes =
++        match unsafe { msc.rt_prebuild_sizes(gpu.device, true, usage, &[], cmd.instance_count) } {
++            Ok(sz) => sz,
++            Err(e) => {
++                log_error("prebuild_tlas", &e);
++                return;
++            }
++        };
++
++    let Some(scratch_buf) = RtState::ensure_private_buf(
++        gpu,
++        &mut s.scratch_buf,
++        &mut s.scratch_cap,
++        sizes.build_scratch.max(256),
++    ) else {
++        log_error("build_tlas", "failed to allocate TLAS scratch buffer");
++        return;
++    };
++
++    let can_reuse = s.as_map.get(&cmd.dest_va).is_some_and(|e| {
++        e.top
++            && e.alloc_size >= sizes.as_size
++            && e.alloc_size <= sizes.as_size.saturating_mul(2).max(4096)
++    });
++    let (dest_as, dest_rid, dest_alloc, reused) = if can_reuse {
++        let e = s.as_map.get(&cmd.dest_va).expect("checked above");
++        (e.mtl_as, e.resource_id, e.alloc_size, true)
++    } else {
++        // SAFETY: `gpu.device` is live.
++        match unsafe { msc.rt_create_as(gpu.device, sizes.as_size) } {
++            Ok((h, actual, rid)) => {
++                residency::add_rt(h);
++                (h, rid, actual, false)
++            }
++            Err(e) => {
++                log_error("create_tlas", &e);
++                return;
++            }
++        }
++    };
++
++    // Per-TLAS `InstanceContributionToHitGroupIndex` buffer (read by RayQuery shaders via header).
++    let need_contribs = cmd.instance_count.max(1);
++    let existing_contrib = s
++        .as_map
++        .get(&cmd.dest_va)
++        .filter(|e| e.top && e.contrib_buf != 0 && e.contrib_cap >= need_contribs)
++        .map(|e| (e.contrib_buf, e.contrib_gpu, e.contrib_cap));
++    let (contrib_buf, contrib_gpu, contrib_cap, reused_contrib) =
++        if let Some((b, g, c)) = existing_contrib {
++            (b, g, c, true)
++        } else {
++            let cap = need_contribs.next_power_of_two().max(64);
++            let bytes = (u64::from(cap) * 4).next_multiple_of(256);
++            let Some((b, g, _)) =
++                gpu.wm
++                    .new_buffer(gpu.device, bytes, victory_metal::STORAGE_PRIVATE)
++            else {
++                log_error("build_tlas", "failed to allocate TLAS contrib buffer");
++                if !reused {
++                    residency::release_rt(gpu, dest_as, dest_alloc);
++                }
++                return;
++            };
++            residency::add_rt(b);
++            (b, g, cap, false)
++        };
++
++    let Some((inst_buf, count_buf)) =
++        encode_instances(s, batch, cmd, dest_rid, contrib_buf, contrib_gpu)
++    else {
++        if !reused {
++            residency::release_rt(gpu, dest_as, dest_alloc);
++        }
++        if !reused_contrib {
++            residency::release_rt(gpu, contrib_buf, u64::from(contrib_cap) * 4);
++        }
++        return;
+     };
+ 
+     let want_compact_slot = !cmd.postbuild_compacted_vas.is_empty() || (cmd.flags & 0x02) != 0;
+     let existing_slot = reused
+         .then(|| s.as_map.get(&cmd.dest_va).and_then(|e| e.compacted_slot))
+         .flatten();
+-    let (compacted_slot, post_buf, post_off) = if want_compact_slot {
+-        if let Some(slot) = existing_slot
+-            && let Some((b, o)) = s.compacted_slot_location(slot)
+-        {
+-            (Some(slot), b, o)
+-        } else if let Some((slot, b, o)) = s.alloc_compacted_slot(gpu) {
+-            (Some(slot), b, o)
+-        } else {
+-            (None, 0, 0)
+-        }
++    let (compacted_slot, post_buf, post_off) = if want_compact_slot || existing_slot.is_some() {
++        s.compacted_output(gpu, existing_slot)
++            .map_or((None, 0, 0), |(slot, b, off)| (Some(slot), b, off))
+     } else {
+-        (existing_slot, 0, 0)
++        (None, 0, 0)
+     };
+ 
+     let build_res = std::cell::Cell::new(None::<String>);
+@@ -1439,10 +1511,10 @@ fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+     if let Some(err) = build_res.into_inner() {
+         log_error("rt_build_tlas", &err);
+         if !reused {
+-            batch.retire_resident(dest_as);
++            residency::release_rt(gpu, dest_as, dest_alloc);
+         }
+         if !reused_contrib {
+-            batch.retire_resident(contrib_buf);
++            residency::release_rt(gpu, contrib_buf, u64::from(contrib_cap) * 4);
+         }
+         if existing_slot.is_none() {
+             s.free_compacted_slot(compacted_slot);
+@@ -1450,18 +1522,27 @@ fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+         return;
+     }
+ 
++    let epoch = if cmd.instance_count == 0 {
++        0
++    } else {
++        s.tlas_epoch += 1;
++        s.snapshots.insert(s.tlas_epoch, 1);
++        s.tlas_epoch
++    };
+     if reused {
+         if let Some(e) = s.as_map.get_mut(&cmd.dest_va) {
++            let old_epoch = std::mem::replace(&mut e.epoch, epoch);
+             e.usage = usage;
+             e.compacted_slot = compacted_slot;
+             if !reused_contrib {
+                 let old_c = std::mem::replace(&mut e.contrib_buf, contrib_buf);
+                 if old_c != 0 {
+-                    batch.retire_resident(old_c);
++                    residency::release_rt(gpu, old_c, u64::from(e.contrib_cap) * 4);
+                 }
+                 e.contrib_gpu = contrib_gpu;
+                 e.contrib_cap = contrib_cap;
+             }
++            s.release_snapshot(gpu, old_epoch);
+         }
+     } else if let Some(mut old) = s.as_map.insert(
+         cmd.dest_va,
+@@ -1471,6 +1552,7 @@ fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+             alloc_size: dest_alloc,
+             usage,
+             top: true,
++            epoch,
+             geom_sig: Vec::new(),
+             compacted_slot,
+             contrib_buf,
+@@ -1481,7 +1563,7 @@ fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
+         if reused_contrib {
+             old.contrib_buf = 0; // transferred ownership to new entry
+         }
+-        s.retire_entry(batch, old);
++        s.retire_entry(gpu, old);
+     }
+     LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
+     STAT_TLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
+@@ -1503,13 +1585,14 @@ pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bo
+         return;
+     };
+     let mut s = rt_state();
+-    let Some((src_as, src_alloc, src_usage, src_top, src_geom_sig, src_slot, src_contrib, src_contrib_cap)) =
++    let Some((src_as, src_alloc, src_usage, src_top, src_epoch, src_geom_sig, src_slot, src_contrib, src_contrib_cap)) =
+         s.as_map.get(&src_va).map(|e| {
+             (
+                 e.mtl_as,
+                 e.alloc_size,
+                 e.usage,
+                 e.top,
++                e.epoch,
+                 e.geom_sig.clone(),
+                 e.compacted_slot,
+                 e.contrib_buf,
+@@ -1540,7 +1623,7 @@ pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bo
+             return;
+         }
+     };
+-    residency::add(dst_as);
++    residency::add_rt(dst_as);
+ 
+     let copy_res = std::cell::Cell::new(None::<String>);
+     batch.rt_run(
+@@ -1554,7 +1637,7 @@ pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bo
+     );
+     if let Some(err) = copy_res.into_inner() {
+         log_error("rt_copy_as", &err);
+-        batch.retire_resident(dst_as);
++        residency::release_rt(gpu, dst_as, dst_alloc);
+         return;
+     }
+ 
+@@ -1567,10 +1650,10 @@ pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bo
+                 .new_buffer(gpu.device, bytes, victory_metal::STORAGE_PRIVATE)
+         else {
+             log_error("copy_tlas", "failed to allocate TLAS contrib buffer");
+-            batch.retire_resident(dst_as);
++            residency::release_rt(gpu, dst_as, dst_alloc);
+             return;
+         };
+-        residency::add(cbuf);
++        residency::add_rt(cbuf);
+         if src_contrib != 0 {
+             let copy_bytes = u64::from(src_contrib_cap) * 4;
+             if copy_bytes > 0 {
+@@ -1594,6 +1677,14 @@ pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bo
+         (0, 0, 0)
+     };
+ 
++    let epoch = if src_top {
++        if src_epoch != 0 {
++            *s.snapshots.get_mut(&src_epoch).expect("live source TLAS") += 1;
++        }
++        src_epoch
++    } else {
++        s.tlas_epoch + 1
++    };
+     if let Some(old) = s.as_map.insert(
+         dst_va,
+         AccelEntry {
+@@ -1602,6 +1693,7 @@ pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bo
+             alloc_size: dst_alloc,
+             usage: src_usage,
+             top: src_top,
++            epoch,
+             geom_sig: src_geom_sig,
+             compacted_slot: None,
+             contrib_buf: dst_contrib_buf,
+@@ -1609,7 +1701,7 @@ pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bo
+             contrib_cap: dst_contrib_cap,
+         },
+     ) {
+-        s.retire_entry(batch, old);
++        s.retire_entry(gpu, old);
+     }
+     if !src_top {
+         s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
+@@ -1655,22 +1747,14 @@ pub(crate) fn exec_emit_postbuild(
+     if is_compacted {
+         let mut s = rt_state();
+         for &src_va in sources {
+-            let Some((src_as, existing_slot)) = s
+-                .as_map
+-                .get(&src_va)
+-                .map(|e| (e.mtl_as, e.compacted_slot))
++            let Some((src_as, existing_slot)) =
++                s.as_map.get(&src_va).map(|e| (e.mtl_as, e.compacted_slot))
+             else {
+                 continue;
+             };
+-            let Some((slot, post_buf, post_off)) = existing_slot
+-                .and_then(|sl| s.compacted_slot_location(sl).map(|(b, o)| (sl, b, o)))
+-                .or_else(|| s.alloc_compacted_slot(gpu))
+-            else {
++            let Some((slot, post_buf, post_off)) = s.compacted_output(gpu, existing_slot) else {
+                 continue;
+             };
+-            if let Some(e) = s.as_map.get_mut(&src_va) {
+-                e.compacted_slot = Some(slot);
+-            }
+             let emit_res = std::cell::Cell::new(None::<String>);
+             batch.rt_run("write compacted size", |cmdbuf, fence| {
+                 // SAFETY: all handles are live/resident and `cmdbuf` has no open encoder.
+@@ -1682,6 +1766,11 @@ pub(crate) fn exec_emit_postbuild(
+             });
+             if let Some(err) = emit_res.into_inner() {
+                 log_error("rt_write_compacted_size", &err);
++                if existing_slot.is_none() {
++                    s.free_compacted_slot(Some(slot));
++                }
++            } else if let Some(e) = s.as_map.get_mut(&src_va) {
++                e.compacted_slot = Some(slot);
+             }
+         }
+     }
+@@ -1690,11 +1779,11 @@ pub(crate) fn exec_emit_postbuild(
+ }
+ 
+ /// Explicitly evicts a single acceleration structure at `va` (called via the
+-/// optional `VictoryRtEvict` export when the title/layer frees a BVH arena slot
+-/// or prebuilt BLAS lease so its `MTLAccelerationStructure` VRAM is reclaimed
+-/// immediately once in-flight GPU work finishes).
++/// optional `VictoryRtEvict` export when the caller frees a BVH arena slot).
++/// A live indirect TLAS can still trace the old BLAS after this VA is reused.
++/// The last such TLAS and its outstanding GPU work gate physical retirement.
+ pub(crate) fn evict(va: u64) {
+-    if va == 0 || LIVE_AS_COUNT.load(Ordering::Acquire) == 0 {
++    if va == 0 {
+         return;
+     }
+     let Some(g) = gpu() else {
+@@ -1704,16 +1793,7 @@ pub(crate) fn evict(va: u64) {
+     let Some(entry) = s.as_map.remove(&va) else {
+         return;
+     };
+-    if !entry.top {
+-        s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
+-    }
+-    if entry.mtl_as != 0 {
+-        residency::release(g, entry.mtl_as);
+-    }
+-    if entry.contrib_buf != 0 {
+-        residency::release(g, entry.contrib_buf);
+-    }
+-    s.free_compacted_slot(entry.compacted_slot);
++    s.retire_entry(g, entry);
+     LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
+     STAT_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+ }
+@@ -1734,24 +1814,11 @@ pub(crate) fn resource_dropped(gpu: &Gpu, base_va: u64, width: u64) {
+     if keys.is_empty() {
+         return;
+     }
+-    let mut blas_changed = false;
+     for va in keys {
+         if let Some(entry) = s.as_map.remove(&va) {
+-            if !entry.top {
+-                blas_changed = true;
+-            }
+-            if entry.mtl_as != 0 {
+-                residency::release(gpu, entry.mtl_as);
+-            }
+-            if entry.contrib_buf != 0 {
+-                residency::release(gpu, entry.contrib_buf);
+-            }
+-            s.free_compacted_slot(entry.compacted_slot);
++            s.retire_entry(gpu, entry);
+         }
+     }
+-    if blas_changed {
+-        s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
+-    }
+     LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
+ }
+ 
+diff --git a/crates/victory-d3d12/src/submit.rs b/crates/victory-d3d12/src/submit.rs
+index f6d547b76fc3a32e890ea933efa0d3dbbc31d5f3..6bee17546acdb47309430713a2c60e915ab42e26 100644
+--- a/crates/victory-d3d12/src/submit.rs
++++ b/crates/victory-d3d12/src/submit.rs
+@@ -293,10 +293,6 @@ pub(crate) struct Batch {
+     pub arena: draw::Arena,
+     /// Objects released once the command buffer is done.
+     keep: Vec<Handle>,
+-    /// Resident Metal objects replaced during this batch; handed to
+-    /// `residency::release` right after the batch's last command buffer is
+-    /// committed so they remain resident throughout this submission.
+-    retire_resident: Vec<Handle>,
+     work: u32,
+     /// Command buffers committed so far.
+     committed: u32,
+@@ -363,7 +359,7 @@ impl Batch {
+     /// (its address, which names it in the stall report).
+     pub(crate) fn new(gpu: &'static Gpu, queue: usize, lists: usize) -> Batch {
+         let lock = lock();
+-        let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
++        let submission = SUBMISSIONS.fetch_add(1, Ordering::AcqRel) + 1;
+         let holding = Holding::begin(format!(
+             "submission #{submission} ({lists} lists) on queue {queue:#x}"
+         ));
+@@ -378,7 +374,6 @@ impl Batch {
+             open: Open::None,
+             arena: draw::Arena::default(),
+             keep: Vec::new(),
+-            retire_resident: Vec::new(),
+             work: 0,
+             committed: 0,
+             notes: Vec::new(),
+@@ -666,22 +661,11 @@ impl Batch {
+     /// Host work on Metal recorded into a list (`VictoryMetalRecord`): `run`
+     /// encodes into `cmdbuf` with the fence every encoder of ours waits for and
+     /// updates (`Order::D3d12` work before it is joined onto that fence first).
+-    /// When `self.timed` (`label` with `metal_every() > 0`), `profile()`,
+-    /// `sync()`, or GPU debug labelling is active, the recorded work runs in a
+-    /// command buffer of its own so GPU timing and labels are attributed
+-    /// strictly; otherwise it shares the batch's current command buffer.
++    /// The callback owns its command buffer, regardless of the timing and debug settings.
+     pub(crate) fn metal(&mut self, label: Option<&Arc<str>>, run: impl FnOnce(Handle, Handle)) {
+-        // End any open encoder first (so `Mode::Chain` / `Mode::None` never
+-        // leaves an encoder active on `cmdbuf`), then join overlapping work.
+         self.end_encoder();
+         self.join();
+-        let isolate = sync()
+-            || profile()
+-            || debug::msc(self.gpu).is_some()
+-            || (label.is_some() && metal_every() > 0);
+-        if isolate {
+-            self.commit();
+-        }
++        self.commit();
+         let cmdbuf = self.cmdbuf();
+         if let (Some(m), Some(label)) = (debug::msc(self.gpu), label) {
+             self.notes.push(format!("recorded Metal work: {label}"));
+@@ -690,15 +674,11 @@ impl Batch {
+         run(cmdbuf, fence(self.gpu));
+         self.work += 1;
+         add(S::MetalWork, 1);
+-        if isolate {
+-            if profile() {
+-                self.what = label.map(|l| l.to_string());
+-            }
+-            self.timed = label.cloned();
+-            self.commit();
+-        } else {
+-            self.after_encoder();
++        if profile() {
++            self.what = label.map(|l| l.to_string());
+         }
++        self.timed = label.cloned();
++        self.commit();
+     }
+ 
+     /// Encodes a Metal acceleration-structure encoder (`MTLAccelerationStructureCommandEncoder`)
+@@ -707,6 +687,9 @@ impl Batch {
+     pub(crate) fn rt_run(&mut self, label: &str, run: impl FnOnce(Handle, Handle)) {
+         self.end_encoder();
+         self.join();
++        if fence(self.gpu) == 0 {
++            self.commit(); // Without a fence, complete earlier encoders before the AS build.
++        }
+         let cmdbuf = self.cmdbuf();
+         if debug::msc(self.gpu).is_some() {
+             self.notes.push(format!("rt: {label}"));
+@@ -856,15 +839,6 @@ impl Batch {
+         }
+     }
+ 
+-    /// Retires resident allocation `h` once this submission's last command
+-    /// buffer has been committed (keeping `h` alive and resident for the
+-    /// entire submission).
+-    pub(crate) fn retire_resident(&mut self, h: Handle) {
+-        if h != 0 {
+-            self.retire_resident.push(h);
+-        }
+-    }
+-
+     /// Gives the open compute encoder `encoder` the dispatches kept for it
+     /// ([`batched`]).
+     pub(crate) fn flush_compute(&mut self, encoder: Handle) {
+@@ -1077,10 +1051,21 @@ impl Batch {
+     /// before it), or once those are done where nothing is left to commit.
+     fn commit_as(&mut self, last: bool) {
+         self.end_encoder();
+-        let holds =
+-            last && (!self.keep.is_empty() || !self.retire_resident.is_empty() || self.arena.holds());
+-        if self.cmdbuf == 0 && !holds {
+-            return;
++        // The final item closes the submission ticket, even when an earlier
++        // commit consumed its last encoder. The FIFO waiter then covers them all.
++        if self.cmdbuf == 0 {
++            if !last {
++                return;
++            }
++            if self.committed == 0
++                && self.keep.is_empty()
++                && !self.arena.holds()
++                && done_ticket() == self.submission - 1
++            {
++                DONE_TICKET.store(self.submission, Ordering::Release);
++                residency::collect_pressure(self.gpu);
++                return;
++            }
+         }
+         let mut done = Done {
+             cmdbuf: std::mem::take(&mut self.cmdbuf),
+@@ -1130,6 +1115,9 @@ impl Batch {
+         if sync() || fence(self.gpu) == 0 {
+             let waited = Instant::now();
+             let failure = finish(self.gpu, done, !self.detail);
++            if last {
++                residency::collect_pressure(self.gpu);
++            }
+             add(S::WaitUs, waited.elapsed().as_micros() as u64);
+             if self.detail {
+                 self.failure = failure;
+@@ -1137,11 +1125,6 @@ impl Batch {
+         } else {
+             send(done);
+         }
+-        if last && !self.retire_resident.is_empty() {
+-            for h in std::mem::take(&mut self.retire_resident) {
+-                residency::release(self.gpu, h);
+-            }
+-        }
+     }
+ 
+     /// Commits, then waits until the GPU has done everything committed so
+@@ -1259,27 +1242,20 @@ struct Pending {
+     items: VecDeque<Item>,
+     /// Command buffers sent and not yet done.
+     in_flight: u64,
+-    /// Command buffers ever sent and done ([`ticket`], [`reached`]).
+-    sent: u64,
+-    done: u64,
+ }
+ 
+ static PENDING: Mutex<Pending> = Mutex::new(Pending {
+     items: VecDeque::new(),
+     in_flight: 0,
+-    sent: 0,
+-    done: 0,
+ });
+ 
+-/// Lock-free mirror of `PENDING.done` for fast retired-object polling in
+-/// `residency::flush`.
++/// The latest whole batch completed, including its last command buffer.
+ static DONE_TICKET: AtomicU64 = AtomicU64::new(0);
+ 
+-/// What has been sent and is not done yet, if anything: work an object let
+-/// go now may still be used by ([`done_ticket`]).
+-pub(crate) fn ticket() -> Option<u64> {
+-    let p = pending();
+-    (p.done < p.sent).then_some(p.sent)
++/// Includes the batch currently encoding under ENCODE. Resources retired by
++/// another thread between encoding and commit must survive this ticket too.
++pub(crate) fn ticket() -> u64 {
++    SUBMISSIONS.load(Ordering::Acquire)
+ }
+ 
+ /// The latest completed submission ticket (lock-free).
+@@ -1298,7 +1274,6 @@ fn send(done: Done) {
+     waiter();
+     let mut p = pending();
+     p.in_flight += 1;
+-    p.sent += 1;
+     if done.cmdbuf != 0 {
+         IN_FLIGHT_MAX.fetch_max(p.in_flight, Ordering::Relaxed);
+     }
+@@ -1435,14 +1410,17 @@ fn waiter() {
+                     };
+                     match item {
+                         Item::Done(done) => {
++                            let last = done.meta.last;
+                             finish(gpu, done, true);
+-                            {
++                            let idle = {
+                                 let mut p = pending();
+                                 p.in_flight -= 1;
+-                                p.done += 1;
+-                                DONE_TICKET.store(p.done, Ordering::Release);
+-                            }
++                                p.in_flight == 0
++                            };
+                             FINISHED.notify_all();
++                            if idle && last {
++                                residency::collect_pressure(gpu);
++                            }
+                         }
+                         Item::Reach(Reach { fence, value, .. }) => {
+                             if let Ok(f) = fence.cast_object_ref::<Fence>() {
+@@ -1555,6 +1533,9 @@ fn finish(gpu: &Gpu, done: Done, report: bool) -> Option<(CommandBufferStatus, S
+             }
+         }
+     }
++    if done.meta.last {
++        DONE_TICKET.store(done.meta.submission, Ordering::Release);
++    }
+     draw::recycle(gpu, done.chunks);
+     for h in done.keep {
+         // SAFETY: an object the command buffer held on to, released once.
+diff --git a/crates/victory-d3d12/src/swapchain.rs b/crates/victory-d3d12/src/swapchain.rs
+index 38d4a1e0963982f27ec94e4d2b2f904768368cc7..bcdc95adf911e1f875d443b5c3dd1c2eee0031ad 100644
+--- a/crates/victory-d3d12/src/swapchain.rs
++++ b/crates/victory-d3d12/src/swapchain.rs
+@@ -486,7 +486,7 @@ impl SwapChain {
+                 let hr = self.advance(&mut s);
+                 drop(s);
+                 drop(_presenting);
+-                residency::drain(gpu);
++                residency::collect(gpu);
+                 return hr;
+             }
+             let sync = interval > 0 || s.pace > 0.0;
+@@ -749,9 +749,8 @@ impl SwapChain {
+             }
+             self.advance(&mut s)
+         };
+-        // Drain allocations whose prior command buffers have already completed
+-        // without stalling the current frame.
+-        residency::drain(gpu);
++        // Collect eligible retirement batches after presenting.
++        residency::collect(gpu);
+         hr
+     }
+ 
+diff --git a/crates/victory-d3d12/src/tiles/heap_tests.rs b/crates/victory-d3d12/src/tiles/heap_tests.rs
+index b2354028cd9575a182856d8ce5be9eba4717cb27..9e0d927c8e564b68c925e2a32f0506db7e1e21ab 100644
+--- a/crates/victory-d3d12/src/tiles/heap_tests.rs
++++ b/crates/victory-d3d12/src/tiles/heap_tests.rs
+@@ -242,13 +242,14 @@ fn without_the_switch_heaps_are_as_before() {
+         D3D12_HEAP_TYPE_DEFAULT,
+         D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+     );
+-    assert_eq!(refused(&device, &textures), Some(E_NOTIMPL));
+-    TEST_ON.with(|t| t.set(Some(true)));
+-    assert_eq!(
+-        refused(&device, &textures),
+-        Some(E_NOTIMPL),
+-        "a heap of textures fails with the switch too"
+-    );
++    for enabled in [false, true] {
++        TEST_ON.with(|t| t.set(Some(enabled)));
++        let texture_heap = heap(&device, &textures).expect("DEFAULT texture heap");
++        assert!(
++            heap_of(&texture_heap).is_none(),
++            "texture heaps belong to memheap"
++        );
++    }
+ }
+ 
+ #[test]
+@@ -384,16 +385,18 @@ fn a_heap_lives_while_a_buffer_is_placed_in_it() {
+             .filter(|&&m| m == metal)
+             .count()
+     };
++    // Metal can reuse a pointer from a heap released by an earlier test.
++    let previous = released();
+     let r = place(&device, &h, TILE, &buffer_desc(TILE)).expect("placed");
+     drop(h);
+-    assert_eq!(released(), 0, "held by the buffer placed in it");
++    assert_eq!(released(), previous, "held by the buffer placed in it");
+     assert!(BUFFERS.lock().unwrap().contains_key(&gpu_va));
+     // SAFETY: the placed buffer's memory, alive with it.
+     unsafe { mapped(&r).write_volatile(1) };
+     drop(r);
+     assert_eq!(
+         released(),
+-        1,
++        previous + 1,
+         "released once, with the last buffer placed in it"
+     );
+     assert!(
+diff --git a/crates/victory-d3d12/tests/metalfx.rs b/crates/victory-d3d12/tests/metalfx.rs
+index 80595898467011e2b52102af6c9b880f4661968d..b275c48087b6ea1ac2d499b0a187fc75a9478ca6 100644
+--- a/crates/victory-d3d12/tests/metalfx.rs
++++ b/crates/victory-d3d12/tests/metalfx.rs
+@@ -713,7 +713,7 @@ fn temporal_scaler_upscale_end_to_end() {
+         let color_h = mt_color.texture;
+         let depth_h = mt_depth.texture;
+         let motion_h = mt_motion.texture;
+-        let exp_h = mt_exposure.texture;
++        let exp_h = if frame == 0 { mt_exposure.texture } else { 0 };
+         let react_h = if use_reactive { mt_reactive.texture } else { 0 };
+         let out_h = mt_out.texture;
+         record_metal(&g.list, c"metalfx_temporal", move |cmdbuf, fence| {
+@@ -732,12 +732,22 @@ fn temporal_scaler_upscale_end_to_end() {
+                 motion_scale_x: 1.0,
+                 motion_scale_y: 1.0,
+                 pre_exposure: 1.0,
+-                input_content_width: iw,
+-                input_content_height: ih,
++                input_content_width: if frame == 0 { iw } else { 0 },
++                input_content_height: if frame == 0 { ih } else { 0 },
+                 reset: u32::from(frame == 0),
+                 depth_reversed: 1,
+             };
+             // SAFETY: live Metal 3 objects inside `VictoryMetalRecord`.
++            let mut invalid = TemporalEncodeParams {
++                jitter_x: f32::NAN,
++                ..enc
++            };
++            assert_ne!(unsafe { client.temporal_encode(&mut invalid) }, 0);
++            invalid = TemporalEncodeParams {
++                input_content_width: iw + 1,
++                ..enc
++            };
++            assert_ne!(unsafe { client.temporal_encode(&mut invalid) }, 0);
+             let status = unsafe { client.temporal_encode(&mut enc) };
+             assert_eq!(status, 0, "temporal_encode failed: {status:#x}");
+         });
+@@ -866,6 +876,11 @@ fn frame_interpolator_metal3_ops_0_to_3_verbatim() {
+             ui_composited: 0,
+         };
+         // SAFETY: live Metal 3 objects inside `VictoryMetalRecord`.
++        let mut invalid = Encode {
++            delta_time: f32::NAN,
++            ..enc
++        };
++        assert_ne!(unsafe { client.encode(&mut invalid) }, 0);
+         let status = unsafe { client.encode(&mut enc) };
+         assert_eq!(status, 0, "interp encode failed: {status:#x}");
+     });
+@@ -1081,6 +1096,17 @@ fn metal4_fx_standalone_ops() {
+     let m4_interp = client
+         .mtl4_interp_create(&mut ip)
+         .expect("MTL4FXFrameInterpolator");
++    g.reset();
++    record_metal(&g.list, c"reject_mtl4_on_mtl3", move |cmdbuf, fence| {
++        let mut wrong = Encode {
++            interpolator: m4_interp,
++            command_buffer: cmdbuf,
++            fence,
++            ..Default::default()
++        };
++        assert_eq!(unsafe { client.encode(&mut wrong) } as u32, 0xc0000008);
++    });
++    g.execute_and_wait();
+     for iter in 0..6 {
+         let mut run_ip = Mtl4InterpRunParams {
+             context: ctx,
+diff --git a/crates/victory-d3d12/tests/rt.rs b/crates/victory-d3d12/tests/rt.rs
+index 3525842504bf3793cc4ee18df4728e77b1cfcfcf..b57167bc7d59816c0b718b4ea9b9fa5b8cfbcf17 100644
+--- a/crates/victory-d3d12/tests/rt.rs
++++ b/crates/victory-d3d12/tests/rt.rs
+@@ -116,10 +116,14 @@ fn dxr_tier_1_1_blas_compact_tlas_and_srv_end_to_end() {
+     let mut vb_ptr = std::ptr::null_mut();
+     unsafe { vb.Map(0, None, Some(&mut vb_ptr)).expect("map vb") };
+     let verts: [[f32; 3]; 3] = [[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [0.0, 1.0, 1.0]];
++    // Two packed slices start four bytes into the buffer. Both need staging.
++    // The first slice is 72 bytes, so rounding the second to 16 would break its 12-byte stride.
+     unsafe {
+-        std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vb_ptr.cast(), size_of_val(&verts));
++        let dst = vb_ptr.cast::<u8>().add(4);
++        for i in 0..2 {
++            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), dst.add(i * 36), 36);
++        }
+     }
+-
+     let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+         Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+@@ -129,23 +133,24 @@ fn dxr_tier_1_1_blas_compact_tlas_and_srv_end_to_end() {
+                 IndexFormat: DXGI_FORMAT_UNKNOWN,
+                 VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                 IndexCount: 0,
+-                VertexCount: 3,
++                VertexCount: 6,
+                 IndexBuffer: 0,
+                 VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+-                    StartAddress: unsafe { vb.GetGPUVirtualAddress() },
++                    StartAddress: unsafe { vb.GetGPUVirtualAddress() + 4 },
+                     StrideInBytes: 12,
+                 },
+             },
+         },
+     };
++    let geometries = [geom, geom];
+     let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+         Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+             | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
+-        NumDescs: 1,
++        NumDescs: geometries.len() as u32,
+         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+-            pGeometryDescs: &geom,
++            pGeometryDescs: geometries.as_ptr(),
+         },
+     };
+     let mut blas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+@@ -197,6 +202,11 @@ fn dxr_tier_1_1_blas_compact_tlas_and_srv_end_to_end() {
+         D3D12_HEAP_TYPE_DEFAULT,
+         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+     );
++    let clone_buf = make_buffer(
++        &device, 256, D3D12_HEAP_TYPE_DEFAULT,
++        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
++    );
++    let clone_va = unsafe { clone_buf.GetGPUVirtualAddress() };
+     let scratch_buf = make_buffer(
+         &device,
+         1024,
+@@ -319,8 +329,12 @@ fn dxr_tier_1_1_blas_compact_tlas_and_srv_end_to_end() {
+             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+         );
+         list.BuildRaytracingAccelerationStructure(&tlas_desc, None);
++        list.CopyRaytracingAccelerationStructure(
++            clone_va, tlas_va, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
++        );
+         list.CopyBufferRegion(&readback_hdr, 0, &tlas_buf, 0, 64);
+         list.CopyBufferRegion(&readback_hdr, 64, &empty_tlas_buf, 0, 64);
++        list.CopyBufferRegion(&readback_hdr, 128, &clone_buf, 0, 64);
+         list.Close().expect("close 2");
+         let cmd_list: ID3D12CommandList = list.cast().unwrap();
+         queue.ExecuteCommandLists(&[Some(cmd_list)]);
+@@ -367,5 +381,124 @@ fn dxr_tier_1_1_blas_compact_tlas_and_srv_end_to_end() {
+     // DescriptorEntry at `at` must store `gpu_va == tlas_va`, `texture_view_id == 0`, `metadata == 0`.
+     let entry: [u64; 3] = unsafe { *(at.ptr as *const [u64; 3]) };
+     assert_eq!(entry, [tlas_va, 0, 0]);
++    // Recycle the same AS address while the batch is still encoding. A copy may
++    // consume its source until completion even after the CPU evicts that address.
++    unsafe extern "system" fn evict(ctx: *mut std::ffi::c_void, _: u64, _: u64) {
++        victory_d3d12::VictoryRtEvict(ctx as u64);
++    }
++    unsafe extern "system" fn release_va(_: *mut std::ffi::c_void) {}
++    unsafe extern "system" {
++        fn VictoryMetalRecord(
++            list: *mut std::ffi::c_void,
++            work: *const victory_metal::external::Work,
++        ) -> i32;
++    }
++    let eviction = victory_metal::external::Work {
++        run: evict,
++        release: release_va,
++        ctx: blas_va as *mut _,
++        label: std::ptr::null(),
++    };
++    unsafe {
++        // The clone still traces the first triangle after both original AS addresses are reused.
++        victory_d3d12::VictoryRtEvict(blas_c_va);
++        victory_d3d12::VictoryRtEvict(tlas_va);
++        for i in 0..6 {
++            vb_ptr.cast::<u8>().add(4 + i * 12 + 8).cast::<f32>().write(3.0);
++        }
++        alloc.Reset().unwrap();
++        list.Reset(&alloc, None).unwrap();
++        hdr_ptr.cast::<u64>().write(0);
++        pb_ptr.cast::<u64>().write(0);
++        for i in 0..80 {
++            list.BuildRaytracingAccelerationStructure(&blas_desc, None);
++            list.CopyRaytracingAccelerationStructure(
++                blas_c_va,
++                blas_va,
++                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
++            );
++            if i % 8 == 7 {
++                assert_eq!(VictoryMetalRecord(list.as_raw(), &eviction), 0);
++            }
++        }
++        list.BuildRaytracingAccelerationStructure(&tlas_desc, Some(&[pb]));
++        list.CopyBufferRegion(&readback_hdr, 0, &tlas_buf, 0, 64);
++        list.Close().unwrap();
++        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
++        wait_queue(&device, &queue, 3);
++        assert_ne!(*hdr_ptr.cast::<u64>(), 0);
++        assert_eq!(*pb_ptr.cast::<u64>(), 256);
++
++        // Submit a later GPU ray query against both the surviving clone and the new TLAS.
++        let wm = victory_metal::Winemetal::get().unwrap();
++        let metal_device = wm.default_device().unwrap();
++        let library = victory_metal::Msc::get().unwrap().library_from_source(metal_device,
++            c"#include <metal_stdlib>
++              #include <metal_raytracing>
++              using namespace metal;
++              using namespace metal::raytracing;
++              struct Header { instance_acceleration_structure tlas; ulong contrib; };
++              kernel void trace_snapshot(constant Header *h [[buffer(0)]], device uint2 *out [[buffer(1)]],
++                                         uint i [[thread_position_in_grid]]) {
++                  ray r(float3(0), float3(0,0,1), 0.001f, 100.0f);
++                  intersector<triangle_data, instancing> inter;
++                  auto hit = inter.intersect(r, h[i].tlas, 255);
++                  out[i] = uint2(hit.type == intersection_type::triangle ? hit.user_instance_id : 0,
++                                 as_type<uint>(hit.distance));
++              }").unwrap();
++        let pso = wm.compute_pipeline_in(metal_device, library, c"trace_snapshot").unwrap();
++        let (buffer, _, mapped) = wm.new_buffer(metal_device, 512, victory_metal::STORAGE_SHARED).unwrap();
++        std::ptr::copy_nonoverlapping(hdr_ptr.cast::<u8>().add(128), mapped, 16);
++        std::ptr::copy_nonoverlapping(hdr_ptr.cast::<u8>(), mapped.add(16), 16);
++        let mut handles = [pso, buffer];
++        let trace = victory_metal::external::Work {
++            run: trace_snapshots, release: release_va, ctx: handles.as_mut_ptr().cast(),
++            label: c"trace TLAS snapshots".as_ptr(),
++        };
++        alloc.Reset().unwrap();
++        list.Reset(&alloc, None).unwrap();
++        assert_eq!(VictoryMetalRecord(list.as_raw(), &trace), 0);
++        list.Close().unwrap();
++        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
++        wait_queue(&device, &queue, 4);
++        for (i, expected) in [1.0_f32, 3.0].into_iter().enumerate() {
++            let hit = mapped.add(256).cast::<u32>().add(i * 2);
++            assert_eq!(hit.read(), 0x1234, "ray missed TLAS {i}");
++            let distance = f32::from_bits(hit.add(1).read());
++            assert!((distance - expected).abs() < 0.001, "snapshot {i} hit at {distance}");
++            eprintln!("TLAS {i} ray hit instance 0x1234 at distance {distance}");
++        }
++        for handle in [buffer, pso, library, metal_device] {
++            (wm.NSObject_release)(handle);
++        }
++        victory_d3d12::VictoryRtEvict(clone_va);
++    }
+     eprintln!("victory-d3d12 DXR Tier 1.1 end-to-end test PASSED on Apple M6!");
+ }
++
++unsafe extern "system" fn trace_snapshots(ctx: *mut std::ffi::c_void, cmdbuf: u64, fence: u64) {
++    use victory_metal::{CmdBase, CmdDispatch, CmdFence, CmdSetBuffer, CmdSetPso, Size, compute};
++    let wm = victory_metal::Winemetal::get().unwrap();
++    // SAFETY: the test owns these two handles until its queue fence completes.
++    let [pso, buffer] = unsafe { *ctx.cast::<[u64; 2]>() };
++    let mut chain = victory_metal::render::Chain::default();
++    if fence != 0 {
++        chain.push(CmdFence { base: CmdBase::new(compute::WAIT_FOR_FENCE), fence });
++    }
++    let group = Size { width: 1, height: 1, depth: 1 };
++    chain.push(CmdSetPso {
++        base: CmdBase::new(compute::SET_PSO), pso, threadgroup_size: Size { width: 2, ..group },
++    });
++    for (index, offset) in [(0, 0), (1, 256)] {
++        chain.push(CmdSetBuffer { base: CmdBase::new(compute::SET_BUFFER), buffer, offset, index });
++    }
++    chain.push(CmdDispatch { base: CmdBase::new(compute::DISPATCH), size: group });
++    if fence != 0 {
++        chain.push(CmdFence { base: CmdBase::new(compute::UPDATE_FENCE), fence });
++    }
++    unsafe {
++        let encoder = (wm.MTLCommandBuffer_computeCommandEncoder)(cmdbuf, false);
++        (wm.MTLComputeCommandEncoder_encodeCommands)(encoder, chain.link().unwrap());
++        (wm.MTLCommandEncoder_endEncoding)(encoder);
++    }
++}
+diff --git a/crates/victory-d3d12/tests/tables.rs b/crates/victory-d3d12/tests/tables.rs
+index 15eb9ccc5dbf1ac56aac3c1d1d47941658caac5e..2699c9b1866dfa9d414629d1dcfb7466c9e39639 100644
+--- a/crates/victory-d3d12/tests/tables.rs
++++ b/crates/victory-d3d12/tests/tables.rs
+@@ -1,8 +1,8 @@
+ //! Compute work reaching buffers through descriptor tables, as VIne's
+ //! own passes do (their shaders compiled by `D3DCompile` for `cs_5_1`,
+ //! which victorymsc converts to DXIL first), beside the same shader through
+-//! a root view. One thread group of one thread each, writing inside its
+-//! buffers: nothing that could fault or hang the GPU. Skipped where
++//! a root view. Reads include the end of a descriptor within a larger
++//! backing buffer. Skipped where
+ //! winemetal is not installed. Run with the Metal route's Wine:
+ //! `tools/macos/test-wine.sh -p victory-d3d12 --test tables`.
+ 
+@@ -415,6 +415,32 @@ void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x * 4, src.Load(id.x *
+         list.Dispatch(1, 1, 1);
+     });
+     assert_eq!(words(&dst, 4), [11, 21, 31, 41]);
++    // The last two words still contain 30 and 40 beyond the shorter descriptor.
++    unsafe {
++        device.CreateShaderResourceView(
++            &src,
++            Some(&raw_srv(2)),
++            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu },
++        );
++    }
++    run(&device, &root, &pso, |list| unsafe {
++        list.SetDescriptorHeaps(&[Some(heap.clone())]);
++        list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
++        list.Dispatch(1, 1, 1);
++    });
++    let result = words(&dst, 4);
++    let mode = std::env::var("VICTORY_MSC_FAST_IR")
++        .ok()
++        .and_then(|s| s.trim().parse::<u32>().ok())
++        .unwrap_or(1);
++    let bc = std::env::var("VICTORY_MSC_BOUNDS_CHECK")
++        .ok()
++        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
++    eprintln!("FAST_IR={mode}, BC={bc}, two-word view, four GPU loads plus one: {result:?}");
++    assert_eq!(result[..2], [11, 21]);
++    if mode == 0 || (mode == 1 && bc) {
++        assert_eq!(result[2..], [1, 1], "out-of-view loads must read zero");
++    }
+ }
+ 
+ /// A typed view description of `n` 32-bit unsigned elements from `first`.
+diff --git a/crates/victory-metal/src/lib.rs b/crates/victory-metal/src/lib.rs
+index c1b8dc68f95126fe6448feef60a7afc1f8678dc0..71d42b41f609c8172618617fcb82ffd3c72a7e08 100644
+--- a/crates/victory-metal/src/lib.rs
++++ b/crates/victory-metal/src/lib.rs
+@@ -56,6 +56,8 @@ pub const STORAGE_PRIVATE: u64 = 32;
+ pub const HAZARD_UNTRACKED: u64 = 256;
+ /// `WMTResourceOptions`: hazards explicitly tracked by Metal (`MTLResourceHazardTrackingModeTracked`).
+ pub const HAZARD_TRACKED: u64 = 512;
++/// Resource options shared by the placement heap and its texture size queries and allocations.
++pub const PLACEMENT_OPTIONS: u64 = STORAGE_PRIVATE | HAZARD_TRACKED;
+ 
+ /// `WMTBufferInfo`: with `memory.ptr` set, the buffer is made over that
+ /// memory without a copy (`newBufferWithBytesNoCopy`); its GPU address comes
+@@ -1845,8 +1847,8 @@ impl Msc {
+     }
+ 
+     /// Writes the pipelines added since the last write as a new shard,
+-    /// once `quiet_ms` passed since the last was added or `max_age_ms`
+-    /// since the first (both 0: now); what it wrote is in the state.
++    /// after 32 additions and `quiet_ms` without another, or after `max_age_ms`
++    /// from the first. Two zero intervals force any pending pipelines to disk.
+     pub fn archive_write(&self, quiet_ms: u64, max_age_ms: u64) -> Result<ArchiveState, String> {
+         let mut p = ArchiveParams {
+             op: 1,
+@@ -1936,7 +1938,7 @@ impl Msc {
+         (unsafe { f((&raw mut *p).cast()) } == 0).then_some((p.size, p.align))
+     }
+ 
+-    /// Creates a private untracked `MTLHeapTypePlacement` Metal heap of `size`
++    /// Creates a private tracked `MTLHeapTypePlacement` Metal heap of `size`
+     /// bytes on `device`, returning `(mtl_heap, allocated_size)`.
+     ///
+     /// # Safety
+@@ -1945,7 +1947,7 @@ impl Msc {
+         let mut p = SizeParams {
+             device,
+             kind: 2,
+-            options: STORAGE_PRIVATE | HAZARD_TRACKED,
++            options: PLACEMENT_OPTIONS,
+             length: size,
+             ..Default::default()
+         };
+@@ -1961,7 +1963,7 @@ impl Msc {
+     /// `p.device` is a live placement `MTLHeap`.
+     pub unsafe fn place_texture(&self, p: &mut SizeParams) -> Option<(Handle, u64)> {
+         p.kind = 3;
+-        p.options = STORAGE_PRIVATE | HAZARD_UNTRACKED;
++        p.options = PLACEMENT_OPTIONS;
+         // SAFETY: by the caller.
+         unsafe { self.size_and_align(p) }
+     }
+diff --git a/crates/victory-shader/src/msc.rs b/crates/victory-shader/src/msc.rs
+index 58594feb635036ae71645f2877cc0b6c07a87c59..562a1b3f7dbe586345670545f12c10a838edf400 100644
+--- a/crates/victory-shader/src/msc.rs
++++ b/crates/victory-shader/src/msc.rs
+@@ -155,7 +155,9 @@ const LEGACY_COMPATIBILITY: u64 = 1 | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 10)
+ /// - `0`: legacy strict compatibility flags (matches pre-FAST_IR shards)
+ /// - `1` (default): Apple GPU family targeting + disables loop-yield
+ ///   instrumentation (`IRCompilerEnableYield=0`) and omits `BoundsCheck` /
+-///   `SampleNaNToZero` to cut GPU ALU cost and Metal register pressure
++///   `SampleNaNToZero` to cut GPU ALU cost and Metal register pressure (reuses
++///   existing `fastir1-v1` archives; set `VICTORY_MSC_BOUNDS_CHECK=1` to keep
++///   `BoundsCheck` in a separate `fastir1-bounds-v1` archive)
+ /// - `2`: aggressive mode (also disables position-inf-to-NaN, position
+ ///   invariance, globally-coherent and FP64 emulation)
+ pub fn fast_ir_mode() -> u32 {
+@@ -169,9 +171,24 @@ pub fn fast_ir_mode() -> u32 {
+     })
+ }
+ 
++/// Whether `VICTORY_MSC_FAST_IR=1` retains `BoundsCheck` (`VICTORY_MSC_BOUNDS_CHECK=1`).
++pub fn bounds_check_override() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("VICTORY_MSC_BOUNDS_CHECK")
++            .ok()
++            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
++    })
++}
++
+ /// Computes `IRCompatibilityFlags` for the given `MTLGPUFamily` (e.g. 1010 for
+ /// Apple 10) and `VICTORY_MSC_FAST_IR` mode.
+ pub fn compat_flags_for(gpu_family: i32, fast_ir: u32) -> u64 {
++    compat_flags_with_bounds(gpu_family, fast_ir, bounds_check_override())
++}
++
++/// Computes `IRCompatibilityFlags` with explicit `keep_bounds_check` control for mode 1.
++pub fn compat_flags_with_bounds(gpu_family: i32, fast_ir: u32, keep_bounds_check: bool) -> u64 {
+     if fast_ir == 0 {
+         return LEGACY_COMPATIBILITY;
+     }
+@@ -187,11 +204,12 @@ pub fn compat_flags_for(gpu_family: i32, fast_ir: u32) -> u64 {
+     if family < 1008 {
+         flags |= 0x100;
+     }
+-    if fast_ir >= 1 {
+-        flags &= !(1 | 32);
++    flags &= !32;
++    if fast_ir >= 1 && !keep_bounds_check {
++        flags &= !1;
+     }
+     if fast_ir >= 2 {
+-        flags &= !(2 | 16 | 0x100);
++        flags &= !(1 | 2 | 16 | 0x100);
+     }
+     flags
+ }
+@@ -602,18 +620,23 @@ mod tests {
+         assert_eq!(compat_flags_for(1010, 0), LEGACY_COMPATIBILITY);
+         assert_eq!(compat_flags_for(1007, 0), LEGACY_COMPATIBILITY);
+ 
+-        // FAST_IR=1 on Apple 10 (M6): clears BoundsCheck (1) and omits <Apple10
+-        // LODBias (8) / SampleNaNToZero (32) / <Apple8 0x100.
+-        let m6_fast1 = compat_flags_for(1010, 1);
+-        assert_eq!(m6_fast1 & 1, 0, "BoundsCheck cleared in FAST_IR=1");
++        // FAST_IR=1 on Apple 10 (M6): default omits BoundsCheck (1) for fast warm archive reuse;
++        // opt-in `keep_bounds_check = true` retains BoundsCheck (1).
++        let m6_fast1 = compat_flags_with_bounds(1010, 1, false);
++        assert_eq!(m6_fast1 & 1, 0, "BoundsCheck cleared in default FAST_IR=1");
+         assert_eq!(m6_fast1 & 32, 0, "SampleNaNToZero cleared in FAST_IR=1");
+         assert_eq!(m6_fast1 & 8, 0, "LODBias omitted on Apple 10");
+         assert_eq!(m6_fast1 & 0x100, 0, "0x100 omitted on Apple 8+");
+         assert_eq!(m6_fast1, 2 | 4 | 16 | 0x80 | 0x600);
+ 
+-        // FAST_IR=1 on Apple 9 keeps LODBias (8) but clears BoundsCheck & SampleNaNToZero.
+-        let a9_fast1 = compat_flags_for(1009, 1);
++        let m6_fast1_bc = compat_flags_with_bounds(1010, 1, true);
++        assert_eq!(m6_fast1_bc, 1 | 2 | 4 | 16 | 0x80 | 0x600);
++
++        // FAST_IR=1 on Apple 9 keeps LODBias (8) and clears SampleNaNToZero.
++        let a9_fast1 = compat_flags_with_bounds(1009, 1, false);
+         assert_eq!(a9_fast1, 2 | 4 | 8 | 16 | 0x80 | 0x600);
++        let a9_fast1_bc = compat_flags_with_bounds(1009, 1, true);
++        assert_eq!(a9_fast1_bc, 1 | 2 | 4 | 8 | 16 | 0x80 | 0x600);
+ 
+         // FAST_IR=2 additionally clears InfToNaN (2) and PositionInvariance (16).
+         let m6_fast2 = compat_flags_for(1010, 2);
+diff --git a/crates/victoryfx-unix/src/lib.rs b/crates/victoryfx-unix/src/lib.rs
+index cc5e3e562ca90dda2f2700b53a4365dcef9bc4c4..4e025b226c8c91cf0cca06959ea6252de7d5356c 100644
+--- a/crates/victoryfx-unix/src/lib.rs
++++ b/crates/victoryfx-unix/src/lib.rs
+@@ -39,12 +39,18 @@ type Sel = *const c_void;
+ #[link(name = "objc")]
+ unsafe extern "C" {
+     fn objc_getClass(name: *const c_char) -> Id;
++    fn objc_getProtocol(name: *const c_char) -> Id;
+     fn sel_registerName(name: *const c_char) -> Sel;
+     fn objc_msgSend();
+     fn objc_autoreleasePoolPush() -> *mut c_void;
+     fn objc_autoreleasePoolPop(pool: *mut c_void);
+ }
+ 
++unsafe extern "C" {
++    fn dispatch_get_global_queue(identifier: isize, flags: usize) -> Id;
++    fn dispatch_async_f(queue: Id, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
++}
++
+ #[link(name = "Foundation", kind = "framework")]
+ unsafe extern "C" {}
+ #[link(name = "Metal", kind = "framework")]
+@@ -86,14 +92,114 @@ enum FxScalerKind {
+     Interpolator,
+ }
+ 
++/// Immutable binding requirements returned by an effect's creation call.
++/// The last binding is always the private output. Optional nil bindings
++/// are checked by each operation before checking the live Metal objects.
++#[derive(Clone, Copy)]
++struct TextureSpec {
++    format: u32,
++    size: [u32; 2],
++    usage: u32,
++}
++
++impl TextureSpec {
++    fn new(format: u32, size: [u32; 2], usage: u32) -> Self {
++        Self {
++            format,
++            size,
++            usage,
++        }
++    }
++
++    fn interpolation(c: &Create) -> [Self; 6] {
++        let [color, output, depth, motion, ui] = c.usage;
++        let picture = Self::new(c.color_format, c.output, color);
++        [
++            picture,
++            picture,
++            Self::new(c.depth_format, c.input, depth),
++            Self::new(c.motion_format, c.input, motion),
++            Self::new(c.ui_format, c.output, ui),
++            Self::new(c.output_format, c.output, output),
++        ]
++    }
++
++    fn temporal(p: &TemporalCreateParams) -> [Self; 6] {
++        let input = [p.input_width, p.input_height];
++        let [color, depth, motion, output, exposure, reactive] = p.usage;
++        [
++            Self::new(p.color_format, input, color),
++            Self::new(p.depth_format, input, depth),
++            Self::new(p.motion_format, input, motion),
++            Self::new(25, [1, 1], exposure), // R16Float
++            Self::new(p.reactive_format, input, reactive),
++            Self::new(p.output_format, [p.output_width, p.output_height], output),
++        ]
++    }
++}
++
++unsafe fn metal3_command_buffer(handle: u64) -> bool {
++    // SAFETY: the ABI supplies a live Metal object. The registered protocol distinguishes
++    // Metal 3 buffers from MTL4CommandBuffer, which also implements the device getter.
++    unsafe {
++        let protocol = objc_getProtocol(c"MTLCommandBuffer".as_ptr());
++        send!(handle as Id, c"conformsToProtocol:", protocol => Id; -> i8) != 0
++    }
++}
++
++unsafe fn valid_bindings(
++    device: Id,
++    specs: &[TextureSpec; 6],
++    textures: [u64; 6],
++    fence: u64,
++    cmdbuf: u64,
++) -> bool {
++    // SAFETY: the ABI supplies live objects; metadata is read before mutating the effect.
++    unsafe {
++        if textures[..5].contains(&textures[5]) {
++            return false;
++        }
++        // The standalone Metal 4 operations create their own Metal 4 buffer.
++        // A caller-supplied buffer here belongs to a legacy Metal 3 encode.
++        if cmdbuf != 0 && !metal3_command_buffer(cmdbuf) {
++            return false;
++        }
++        for h in [fence, cmdbuf] {
++            if h != 0 && send!(h as Id, c"device"; -> Id) != device {
++                return false;
++            }
++        }
++        for (slot, (&spec, h)) in specs.iter().zip(textures).enumerate() {
++            if h == 0 {
++                continue;
++            }
++            let t = h as Id;
++            if send!(t, c"device"; -> Id) != device
++                || get_u64(t, c"pixelFormat") != u64::from(spec.format)
++                || get_u64(t, c"width") != u64::from(spec.size[0])
++                || get_u64(t, c"height") != u64::from(spec.size[1])
++                || get_u64(t, c"sampleCount") != 1
++                || get_u64(t, c"usage") & u64::from(spec.usage) != u64::from(spec.usage)
++                || (slot == 5 && get_u64(t, c"storageMode") != 2)
++            {
++                return false;
++            }
++        }
++    }
++    true
++}
++
+ struct LegacyInterp {
++    device: Id,
++    textures: [TextureSpec; 6],
++    encoding: Mutex<()>,
+     objc: Id,
+ }
+ 
+ // SAFETY: `id<MTLFXFrameInterpolator>` is an Objective-C object safe to encode
+ // and release from calling threads under Wine.
+ unsafe impl Send for LegacyInterp {}
+-// SAFETY: synchronized via `Arc` lifetime and caller command-buffer ordering.
++// SAFETY: the encoding lock serializes mutations of the interpolator properties.
+ unsafe impl Sync for LegacyInterp {}
+ 
+ impl Drop for LegacyInterp {
+@@ -107,6 +213,8 @@ impl Drop for LegacyInterp {
+ }
+ 
+ struct FxScalerHandle {
++    textures: Option<[TextureSpec; 6]>,
++    encoding: Mutex<()>,
+     magic: u64,
+     kind: FxScalerKind,
+     is_mtl4: bool,
+@@ -117,7 +225,7 @@ struct FxScalerHandle {
+ // SAFETY: Objective-C MetalFX scaler/interpolator objects can be encoded/released
+ // across threads; `Arc` ensures lifetime outlives active encode calls.
+ unsafe impl Send for FxScalerHandle {}
+-// SAFETY: `Arc` shared access only reads immutable metadata and encodes under caller sync.
++// SAFETY: metadata is immutable; the encoding lock protects all mutable MetalFX properties.
+ unsafe impl Sync for FxScalerHandle {}
+ 
+ impl Drop for FxScalerHandle {
+@@ -196,9 +304,14 @@ fn live_mtl4_contexts() -> &'static Mutex<HashMap<u64, Arc<Mtl4Context>>> {
+     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+ }
+ 
+-fn register_legacy_interp(objc: Id) -> u64 {
++fn register_legacy_interp(objc: Id, c: &Create) -> u64 {
+     let key = objc as u64;
+-    let arc = Arc::new(LegacyInterp { objc });
++    let arc = Arc::new(LegacyInterp {
++        device: c.device as Id,
++        textures: TextureSpec::interpolation(c),
++        encoding: Mutex::new(()),
++        objc,
++    });
+     if let Ok(mut map) = live_legacy_interps().lock() {
+         map.insert(key, arc);
+     }
+@@ -559,7 +672,7 @@ unsafe fn build_frame_interpolator(
+ ) -> Result<Id, u32> {
+     if device.is_null() {
+         write_error(&mut c.error, "device is null");
+-        return Err(UNSUCCESSFUL);
++        return Err(INVALID_PARAMETER);
+     }
+     if !valid_dims(2, c.input[0], c.input[1], c.output[0], c.output[1]) {
+         write_error(
+@@ -695,7 +808,7 @@ unsafe extern "C" fn create(args: *mut c_void) -> u32 {
+         // SAFETY: `device` is validated non-null in `build_frame_interpolator`.
+         match unsafe { build_frame_interpolator(c, device, std::ptr::null_mut()) } {
+             Ok(i) => {
+-                c.interpolator = register_legacy_interp(i);
++                c.interpolator = register_legacy_interp(i, c);
+                 SUCCESS
+             }
+             Err(status) => status,
+@@ -703,18 +816,55 @@ unsafe extern "C" fn create(args: *mut c_void) -> u32 {
+     })
+ }
+ 
++unsafe fn valid_interpolation(
++    e: &Encode,
++    device: Id,
++    specs: &[TextureSpec; 6],
++    cmdbuf: u64,
++) -> bool {
++    let finite = e
++        .motion_scale
++        .into_iter()
++        .chain(e.jitter)
++        .chain([e.delta_time, e.near, e.far, e.aspect, e.fov_degrees])
++        .all(f32::is_finite);
++    if !finite
++        || e.delta_time <= 0.0
++        || e.near <= 0.0
++        || e.far <= e.near
++        || e.aspect <= 0.0
++        || e.fov_degrees <= 0.0
++        || e.fov_degrees >= 180.0
++        || [e.color, e.depth, e.motion, e.output].contains(&0)
++        || (e.reset == 0 && e.previous == 0)
++        || (e.ui_composited != 0 && e.ui == 0)
++    {
++        return false;
++    }
++    let textures = [e.color, e.previous, e.depth, e.motion, e.ui, e.output];
++    // SAFETY: caller supplied live Metal objects from the bridge.
++    unsafe { valid_bindings(device, specs, textures, e.fence, cmdbuf) }
++}
++
+ unsafe extern "C" fn encode(args: *mut c_void) -> u32 {
+     if args.is_null() {
+         return INVALID_PARAMETER;
+     }
+     // SAFETY: non-null `Encode` passed by the DLL.
+     let e = unsafe { &*args.cast::<Encode>() };
+-    if e.command_buffer == 0 || e.color == 0 || e.output == 0 {
++    if e.command_buffer == 0 {
+         return INVALID_PARAMETER;
+     }
+     let Ok(interp) = get_legacy_interp(e.interpolator) else {
+         return INVALID_HANDLE;
+     };
++    // SAFETY: the caller supplies live frame objects and the registry owns the interpolator.
++    if !pooled(|| unsafe {
++        valid_interpolation(e, interp.device, &interp.textures, e.command_buffer)
++    }) {
++        return INVALID_PARAMETER;
++    }
++    let _encoding = interp.encoding.lock().unwrap_or_else(|e| e.into_inner());
+     pooled(|| {
+         // SAFETY: `interp` is held alive by `Arc` while encoding into live `command_buffer`.
+         unsafe {
+@@ -731,7 +881,12 @@ unsafe fn encode_interpolator_into(interp: Id, e: &Encode, cmdbuf: Id) {
+     unsafe {
+         let textures: [(&CStr, u64); 6] = [
+             (c"setColorTexture:", e.color),
+-            (c"setPrevColorTexture:", e.previous),
++            // A reset has no previous frame. Supply a valid picture for devices
++            // whose descriptor requires prevColorTexture even on a history reset.
++            (
++                c"setPrevColorTexture:",
++                if e.previous == 0 { e.color } else { e.previous },
++            ),
+             (c"setDepthTexture:", e.depth),
+             (c"setMotionTexture:", e.motion),
+             (c"setUITexture:", e.ui),
+@@ -993,8 +1148,10 @@ unsafe extern "C" fn fx_spatial_create(args: *mut c_void) -> u32 {
+                 get_u64(scaler, c"outputTextureUsage") as u32,
+             ];
+             p.scaler = register_scaler(FxScalerHandle {
++                encoding: Mutex::new(()),
+                 magic: FX_HANDLE_MAGIC,
+                 kind: FxScalerKind::Spatial,
++                textures: None,
+                 is_mtl4,
+                 device: p.device as Id,
+                 objc: scaler,
+@@ -1051,6 +1208,11 @@ unsafe extern "C" fn fx_spatial_encode(args: *mut c_void) -> u32 {
+     let Ok(h) = get_scaler(e.scaler, FxScalerKind::Spatial, false) else {
+         return INVALID_HANDLE;
+     };
++    // SAFETY: client-supplied Metal buffer; the scaler registry verified the matching kind first.
++    if !unsafe { metal3_command_buffer(e.cmdbuf) } {
++        return INVALID_PARAMETER;
++    }
++    let _encoding = h.encoding.lock().unwrap_or_else(|e| e.into_inner());
+     pooled(|| {
+         // SAFETY: validated Metal 3 spatial scaler held by `Arc` and live Metal 3 command buffer/textures.
+         unsafe {
+@@ -1120,6 +1282,15 @@ unsafe extern "C" fn fx_temporal_create(args: *mut c_void) -> u32 {
+         );
+         return INVALID_PARAMETER;
+     }
++    if !p.min_scale.is_finite()
++        || !p.max_scale.is_finite()
++        || p.min_scale < 0.0
++        || p.max_scale < 0.0
++        || (p.max_scale != 0.0 && p.min_scale > p.max_scale)
++    {
++        write_error(&mut p.error, "invalid temporal input scale range");
++        return INVALID_PARAMETER;
++    }
+     let class = temporal_descriptor_class();
+     if class.is_null() {
+         write_error(&mut p.error, "MTLFXTemporalScalerDescriptor is unavailable");
+@@ -1173,7 +1344,14 @@ unsafe extern "C" fn fx_temporal_create(args: *mut c_void) -> u32 {
+                 }
+             }
+ 
+-            if p.reactive_format != 0 && responds_to(d, c"setReactiveMaskTextureEnabled:") {
++            if p.reactive_format != 0 {
++                if !responds_to(d, c"setReactiveMaskTextureEnabled:")
++                    || !responds_to(d, c"setReactiveMaskTextureFormat:")
++                {
++                    send!(d, c"release"; -> ());
++                    write_error(&mut p.error, "temporal reactive mask is unavailable");
++                    return NOT_SUPPORTED;
++                }
+                 set_bool(d, c"setReactiveMaskTextureEnabled:", true);
+                 set_u64(
+                     d,
+@@ -1213,9 +1391,17 @@ unsafe extern "C" fn fx_temporal_create(args: *mut c_void) -> u32 {
+                 return UNSUCCESSFUL;
+             }
+ 
+-            let reactive_usage = if p.reactive_format != 0
+-                && responds_to(scaler, c"reactiveTextureUsage")
+-            {
++            let reactive_usage = if p.reactive_format != 0 {
++                if !responds_to(scaler, c"reactiveTextureUsage")
++                    || !responds_to(scaler, c"setReactiveMaskTexture:")
++                {
++                    send!(scaler, c"release"; -> ());
++                    write_error(
++                        &mut p.error,
++                        "temporal scaler does not support reactive mask binding",
++                    );
++                    return NOT_SUPPORTED;
++                }
+                 get_u64(scaler, c"reactiveTextureUsage") as u32
+             } else {
+                 0
+@@ -1231,8 +1417,10 @@ unsafe extern "C" fn fx_temporal_create(args: *mut c_void) -> u32 {
+                 reactive_usage,
+             ];
+             p.scaler = register_scaler(FxScalerHandle {
++                encoding: Mutex::new(()),
+                 magic: FX_HANDLE_MAGIC,
+                 kind: FxScalerKind::Temporal,
++                textures: Some(TextureSpec::temporal(p)),
+                 is_mtl4,
+                 device: p.device as Id,
+                 objc: scaler,
+@@ -1242,6 +1430,50 @@ unsafe extern "C" fn fx_temporal_create(args: *mut c_void) -> u32 {
+     })
+ }
+ 
++unsafe fn temporal_frame(
++    h: &FxScalerHandle,
++    mut e: TemporalEncodeParams,
++    cmdbuf: u64,
++) -> Option<TemporalEncodeParams> {
++    let specs = h.textures.as_ref()?;
++    let [width, height] = specs[0].size;
++    let floats = [
++        e.pre_exposure,
++        e.jitter_x,
++        e.jitter_y,
++        e.motion_scale_x,
++        e.motion_scale_y,
++    ];
++    if !floats.into_iter().all(f32::is_finite)
++        || e.pre_exposure <= 0.0
++        || e.input_content_width > width
++        || e.input_content_height > height
++        || [
++            e.color_texture,
++            e.depth_texture,
++            e.motion_texture,
++            e.output_texture,
++        ]
++        .contains(&0)
++    {
++        return None;
++    }
++    // Automatic exposure ignores the caller's optional exposure texture.
++    if specs[3].usage == 0 {
++        e.exposure_texture = 0;
++    }
++    let textures = [
++        e.color_texture,
++        e.depth_texture,
++        e.motion_texture,
++        e.exposure_texture,
++        e.reactive_texture,
++        e.output_texture,
++    ];
++    // SAFETY: caller supplied live Metal objects from the bridge.
++    unsafe { valid_bindings(h.device, specs, textures, e.fence, cmdbuf) }.then_some(e)
++}
++
+ /// SAFETY: `scaler` is a live `MTLFXTemporalScaler` or `MTL4FXTemporalScaler`,
+ /// `cmdbuf` is the matching Metal 3 or Metal 4 command buffer, and handles in `e` are live.
+ unsafe fn encode_temporal_into(scaler: Id, e: &TemporalEncodeParams, cmdbuf: Id) {
+@@ -1298,15 +1530,20 @@ unsafe extern "C" fn fx_temporal_encode(args: *mut c_void) -> u32 {
+     }
+     // SAFETY: non-null `TemporalEncodeParams` passed by the DLL.
+     let e = unsafe { &*args.cast::<TemporalEncodeParams>() };
+-    if e.cmdbuf == 0 || e.color_texture == 0 || e.output_texture == 0 {
++    if e.cmdbuf == 0 {
+         return INVALID_PARAMETER;
+     }
+     let Ok(h) = get_scaler(e.scaler, FxScalerKind::Temporal, false) else {
+         return INVALID_HANDLE;
+     };
++    // SAFETY: the caller supplies live Metal objects.
++    let Some(e) = pooled(|| unsafe { temporal_frame(&h, *e, e.cmdbuf) }) else {
++        return INVALID_PARAMETER;
++    };
++    let _encoding = h.encoding.lock().unwrap_or_else(|e| e.into_inner());
+     pooled(|| {
+         // SAFETY: validated Metal 3 temporal scaler held by `Arc` and live Metal 3 command buffer/textures.
+-        unsafe { encode_temporal_into(h.objc, e, e.cmdbuf as Id) };
++        unsafe { encode_temporal_into(h.objc, &e, e.cmdbuf as Id) };
+     });
+     SUCCESS
+ }
+@@ -1442,13 +1679,57 @@ unsafe extern "C" fn fx_mtl4_context_release(args: *mut c_void) -> u32 {
+     release_mtl4_context(r.object)
+ }
+ 
++/// Finish a completed allocator generation while holding the context lock.
++unsafe fn finish_mtl4_frame(ctx: &Mtl4Context, state: &mut Mtl4RunState) {
++    // SAFETY: the shared event has passed this frame. The set retains its
++    // textures until the removals are committed, even after clearing the effect properties.
++    unsafe {
++        send!(ctx.allocator, c"reset"; -> ());
++        send!(ctx.residency_set, c"removeAllAllocations"; -> ());
++        send!(ctx.residency_set, c"commit"; -> ());
++    }
++    state.allocator_busy = false;
++}
++
++/// A timed-out API call may be followed immediately by release of the effect
++/// and context. Keep the submitted frame alive until the GPU signals it.
++struct TimedOutFrame {
++    ctx: Arc<Mtl4Context>,
++    _effect: Arc<FxScalerHandle>,
++    command_buffer: Id,
++    fence: Id,
++    seq: u64,
++}
++
++unsafe extern "C" fn finish_timed_out_frame(raw: *mut c_void) {
++    // SAFETY: dispatch_async_f transfers this box to this single callback.
++    let frame = unsafe { Box::from_raw(raw.cast::<TimedOutFrame>()) };
++    // SAFETY: the frame owns the context, command buffer and fence until its event arrives.
++    pooled(|| unsafe {
++        let ctx = &frame.ctx;
++        while send!(ctx.event, c"waitUntilSignaledValue:timeoutMS:", frame.seq => u64, 60_000u64 => u64; -> i8)
++            == 0
++        {
++            // The GPU still owns these resources. This wait runs off the caller's thread.
++        }
++        let mut state = ctx.lock.lock().unwrap_or_else(|e| e.into_inner());
++        if state.seq == frame.seq && state.allocator_busy {
++            finish_mtl4_frame(ctx, &mut state);
++        }
++        send!(frame.command_buffer, c"release"; -> ());
++        send!(frame.fence, c"release"; -> ());
++    });
++}
++
+ /// Records, commits, and synchronously awaits one standalone `MTL4CommandBuffer`,
+ /// keeping referenced textures resident via `MTLResidencySet` and never resetting
+ /// `ctx.allocator` while commands using it remain in flight.
+ /// SAFETY: `ctx` is live, `textures` contains live `id<MTLTexture>`s (or null),
+ /// and `encode_fn` only encodes commands compatible with `MTL4CommandBuffer`.
+ unsafe fn run_mtl4_standalone(
+-    ctx: &Mtl4Context,
++    ctx: &Arc<Mtl4Context>,
++    effect: &Arc<FxScalerHandle>,
++    fence: Id,
+     textures: &[Id],
+     timeout_ms: u32,
+     encode_fn: impl FnOnce(Id),
+@@ -1471,24 +1752,21 @@ unsafe fn run_mtl4_standalone(
+                     // Previous work on `ctx.allocator` is still in flight; do not reset or reuse it.
+                     return UNSUCCESSFUL;
+                 }
+-                send!(ctx.allocator, c"reset"; -> ());
+-                state.allocator_busy = false;
++                finish_mtl4_frame(ctx, &mut state);
+             }
+ 
++            let cmdbuf: Id = send!(ctx.device, c"newCommandBuffer"; -> Id);
++            if cmdbuf.is_null() {
++                return UNSUCCESSFUL;
++            }
+             // Ensure all referenced Metal allocations are resident for Metal 4 execution.
+-            send!(ctx.residency_set, c"removeAllAllocations"; -> ());
+             for &tex in textures {
+                 if !tex.is_null() {
+                     send!(ctx.residency_set, c"addAllocation:", tex => Id; -> ());
+                 }
+             }
+             send!(ctx.residency_set, c"commit"; -> ());
+-            send!(ctx.residency_set, c"requestResidency"; -> ());
+ 
+-            let cmdbuf: Id = send!(ctx.device, c"newCommandBuffer"; -> Id);
+-            if cmdbuf.is_null() {
+-                return UNSUCCESSFUL;
+-            }
+             send!(cmdbuf, c"beginCommandBufferWithAllocator:", ctx.allocator => Id; -> ());
+             send!(cmdbuf, c"useResidencySet:", ctx.residency_set => Id; -> ());
+             encode_fn(cmdbuf);
+@@ -1517,13 +1795,24 @@ unsafe fn run_mtl4_standalone(
+                 ms => u64;
+                 -> i8
+             );
+-            send!(cmdbuf, c"release"; -> ());
+             if ok != 0 {
+-                send!(ctx.allocator, c"reset"; -> ());
+-                state.allocator_busy = false;
++                send!(cmdbuf, c"release"; -> ());
++                finish_mtl4_frame(ctx, &mut state);
+                 SUCCESS
+             } else {
+                 state.allocator_busy = true;
++                let frame = Box::new(TimedOutFrame {
++                    ctx: Arc::clone(ctx),
++                    _effect: Arc::clone(effect),
++                    command_buffer: cmdbuf,
++                    fence: send!(fence, c"retain"; -> Id),
++                    seq: value,
++                });
++                dispatch_async_f(
++                    dispatch_get_global_queue(0, 0),
++                    Box::into_raw(frame).cast(),
++                    finish_timed_out_frame,
++                );
+                 UNSUCCESSFUL
+             }
+         }
+@@ -1549,19 +1838,27 @@ unsafe extern "C" fn fx_mtl4_spatial_run(args: *mut c_void) -> u32 {
+         return INVALID_HANDLE;
+     }
+     let texs = [p.color_texture as Id, p.output_texture as Id];
++    let _encoding = h.encoding.lock().unwrap_or_else(|e| e.into_inner());
+     // SAFETY: `ctx` and `h` are held alive by `Arc`s with no global registry lock held.
+     unsafe {
+-        run_mtl4_standalone(&ctx, &texs, p.timeout_ms, |cmdbuf| {
+-            encode_spatial_into(
+-                h.objc,
+-                cmdbuf,
+-                std::ptr::null_mut(),
+-                p.color_texture as Id,
+-                p.output_texture as Id,
+-                p.input_content_width,
+-                p.input_content_height,
+-            );
+-        })
++        run_mtl4_standalone(
++            &ctx,
++            &h,
++            std::ptr::null_mut(),
++            &texs,
++            p.timeout_ms,
++            |cmdbuf| {
++                encode_spatial_into(
++                    h.objc,
++                    cmdbuf,
++                    std::ptr::null_mut(),
++                    p.color_texture as Id,
++                    p.output_texture as Id,
++                    p.input_content_width,
++                    p.input_content_height,
++                );
++            },
++        )
+     }
+ }
+ 
+@@ -1571,9 +1868,6 @@ unsafe extern "C" fn fx_mtl4_temporal_run(args: *mut c_void) -> u32 {
+     }
+     // SAFETY: non-null `Mtl4TemporalRunParams` passed by the DLL.
+     let p = unsafe { &*args.cast::<Mtl4TemporalRunParams>() };
+-    if p.encode.color_texture == 0 || p.encode.output_texture == 0 {
+-        return INVALID_PARAMETER;
+-    }
+     let Ok(ctx) = get_mtl4_context(p.context) else {
+         return INVALID_HANDLE;
+     };
+@@ -1583,19 +1877,31 @@ unsafe extern "C" fn fx_mtl4_temporal_run(args: *mut c_void) -> u32 {
+     if h.device != ctx.device {
+         return INVALID_HANDLE;
+     }
++    // SAFETY: the caller supplies live Metal objects. The context supplies the command buffer.
++    let Some(encode) = pooled(|| unsafe { temporal_frame(&h, p.encode, 0) }) else {
++        return INVALID_PARAMETER;
++    };
+     let texs = [
+-        p.encode.color_texture as Id,
+-        p.encode.depth_texture as Id,
+-        p.encode.motion_texture as Id,
+-        p.encode.output_texture as Id,
+-        p.encode.exposure_texture as Id,
+-        p.encode.reactive_texture as Id,
++        encode.color_texture as Id,
++        encode.depth_texture as Id,
++        encode.motion_texture as Id,
++        encode.output_texture as Id,
++        encode.exposure_texture as Id,
++        encode.reactive_texture as Id,
+     ];
++    let _encoding = h.encoding.lock().unwrap_or_else(|e| e.into_inner());
+     // SAFETY: `ctx` and `h` are held alive by `Arc`s with no global registry lock held.
+     unsafe {
+-        run_mtl4_standalone(&ctx, &texs, p.timeout_ms, |cmdbuf| {
+-            encode_temporal_into(h.objc, &p.encode, cmdbuf);
+-        })
++        run_mtl4_standalone(
++            &ctx,
++            &h,
++            encode.fence as Id,
++            &texs,
++            p.timeout_ms,
++            |cmdbuf| {
++                encode_temporal_into(h.objc, &encode, cmdbuf);
++            },
++        )
+     }
+ }
+ 
+@@ -1626,8 +1932,10 @@ unsafe extern "C" fn fx_mtl4_interp_create(args: *mut c_void) -> u32 {
+         match unsafe { build_frame_interpolator(&mut p.create, ctx.device, ctx.compiler) } {
+             Ok(i) => {
+                 p.create.interpolator = register_scaler(FxScalerHandle {
++                    encoding: Mutex::new(()),
+                     magic: FX_HANDLE_MAGIC,
+                     kind: FxScalerKind::Interpolator,
++                    textures: Some(TextureSpec::interpolation(&p.create)),
+                     is_mtl4: true,
+                     device: ctx.device,
+                     objc: i,
+@@ -1645,9 +1953,6 @@ unsafe extern "C" fn fx_mtl4_interp_run(args: *mut c_void) -> u32 {
+     }
+     // SAFETY: non-null `Mtl4InterpRunParams` passed by the DLL.
+     let p = unsafe { &*args.cast::<Mtl4InterpRunParams>() };
+-    if p.encode.color == 0 || p.encode.output == 0 {
+-        return INVALID_PARAMETER;
+-    }
+     let Ok(ctx) = get_mtl4_context(p.context) else {
+         return INVALID_HANDLE;
+     };
+@@ -1657,6 +1962,13 @@ unsafe extern "C" fn fx_mtl4_interp_run(args: *mut c_void) -> u32 {
+     if h.device != ctx.device {
+         return INVALID_HANDLE;
+     }
++    let Some(specs) = &h.textures else {
++        return INVALID_HANDLE;
++    };
++    // SAFETY: the caller supplies live Metal objects from the context's device.
++    if !pooled(|| unsafe { valid_interpolation(&p.encode, ctx.device, specs, 0) }) {
++        return INVALID_PARAMETER;
++    }
+     let texs = [
+         p.encode.color as Id,
+         p.encode.previous as Id,
+@@ -1665,11 +1977,19 @@ unsafe extern "C" fn fx_mtl4_interp_run(args: *mut c_void) -> u32 {
+         p.encode.ui as Id,
+         p.encode.output as Id,
+     ];
++    let _encoding = h.encoding.lock().unwrap_or_else(|e| e.into_inner());
+     // SAFETY: `ctx` and `h` are held alive by `Arc`s with no global registry lock held.
+     unsafe {
+-        run_mtl4_standalone(&ctx, &texs, p.timeout_ms, |cmdbuf| {
+-            encode_interpolator_into(h.objc, &p.encode, cmdbuf);
+-        })
++        run_mtl4_standalone(
++            &ctx,
++            &h,
++            p.encode.fence as Id,
++            &texs,
++            p.timeout_ms,
++            |cmdbuf| {
++                encode_interpolator_into(h.objc, &p.encode, cmdbuf);
++            },
++        )
+     }
+ }
+ 
+diff --git a/crates/victorymsc-unix/src/archive.rs b/crates/victorymsc-unix/src/archive.rs
+index 0f4cffd82c9b1b3362b4c94258947a80b24e2186..2ab385ba80aaabcfe74a5a2aab1d6bfa6e9a95dc 100644
+--- a/crates/victorymsc-unix/src/archive.rs
++++ b/crates/victorymsc-unix/src/archive.rs
+@@ -60,22 +60,21 @@ const BURST_ESCALATE_HITS: u64 = 16;
+ const DEFAULT_COLD_BATCH: usize = 4;
+ /// Maximum cold shards kept open in the bounded LRU cache on Run 2+ (after hot tier exists).
+ const DEFAULT_MAX_OPEN_COLD: usize = 4;
+-/// Default idle seconds after the last lookup before evicting opened `MTLBinaryArchive`s.
+-const DEFAULT_IDLE_EVICT_SECS: u64 = 10;
++/// Give a burst of lookups time to reuse hot handles, then return their memory to the UMA budget.
++const HOT_IDLE_SECS: u64 = 30;
++const COLD_IDLE_SECS: u64 = 10;
+ /// Persistent verified-digest metadata file inside each driver-versioned folder.
+ const VERIFIED_FILE: &str = "verified-shards-v1.txt";
+-/// Flush an open in-memory `MTLBinaryArchive` once it accumulates this many
+-/// pipelines so huge cold compiles never hoard gigabytes of RAM or lose tens
+-/// of thousands of pipelines if a single write fails.
+-const MAX_SHARD_PIPELINES: u64 = 2000;
++/// Amortize serialization and shard reopening across a batch of pipelines.
++const MIN_SHARD_PIPELINES: u64 = 32;
+ 
+ /// A request about the archive, as both sides lay it out
+ /// (`victory_metal::ArchiveParams`): unix call 9.
+ #[repr(C)]
+ pub struct ArchiveParams {
+     /// 0 opens the archive in `dir` (once a process; again, says what was
+-    /// opened), 1 writes what was added since the last write (when `quiet_ms`
+-    /// passed since the last pipeline was added, or `max_age_ms` since the
++    /// opened), 1 writes a batch of 32 after `quiet_ms` without additions,
++    /// or any pending pipelines after `max_age_ms` since the
+     /// first unwritten one, or at once with both 0), 2 only counts.
+     pub op: u32,
+     pub reserved: u32,
+@@ -176,9 +175,9 @@ impl Drop for OpenedArchive {
+ #[derive(Clone)]
+ struct ShardEntry {
+     name: String,
+-    #[allow(dead_code)]
+     len: u64,
+     dead: bool,
++    from_disk: bool,
+ }
+ 
+ /// Verified file identity `(len, mtime_secs, mtime_nanos)`.
+@@ -199,6 +198,7 @@ struct LookupState {
+     verified_dirty: bool,
+     active_lookups: usize,
+     last_lookup: Option<Instant>,
++    last_cold_lookup: Option<Instant>,
+     cold_opens: u64,
+     burst_cold_hits: u64,
+     evictions: u64,
+@@ -207,10 +207,11 @@ struct LookupState {
+ /// The archive of this process.
+ pub struct Archive {
+     folder: PathBuf,
+-    shards: u64,
+-    removed: u64,
++    removed: AtomicU64,
+     device: u64,
+-    idle_evict_secs: u64,
++    hot_idle: Duration,
++    cold_idle: Duration,
++    hot_budget: u64,
+     max_open_cold: usize,
+     cold_batch: usize,
+     /// Maximum cold shards scanned on a hot-tier miss after hot shards exist
+@@ -222,6 +223,8 @@ pub struct Archive {
+     /// Serializes lazy shard I/O so concurrent worker threads do not open the
+     /// exact same shard simultaneously.
+     open_lock: Mutex<()>,
++    /// An explicit flush waits for any shard already taken by the background writer.
++    writer: Mutex<()>,
+     run: Mutex<Run>,
+ }
+ 
+@@ -518,10 +521,6 @@ fn env_u64(name: &str, default: u64) -> u64 {
+         .unwrap_or(default)
+ }
+ 
+-fn idle_evict_secs() -> u64 {
+-    env_u64("VICTORY_D3D12_ARCHIVE_IDLE_S", DEFAULT_IDLE_EVICT_SECS)
+-}
+-
+ fn max_open_cold() -> usize {
+     (env_u64("VICTORY_D3D12_ARCHIVE_MAX_COLD", DEFAULT_MAX_OPEN_COLD as u64) as usize).clamp(1, 64)
+ }
+@@ -561,6 +560,9 @@ unsafe fn open(device: u64, dir: &Path, budget: u64) -> Result<Archive, String>
+     let fast = victory_shader::msc::fast_ir_mode();
+     let folder = if fast == 0 {
+         dir.join(format!("{name}-{}-v{FORMAT}", os_build()))
++    } else if fast == 1 && victory_shader::msc::bounds_check_override() {
++        // Opt-in bounds-checked mode-1 binaries stay isolated from fastir1-v1.
++        dir.join(format!("{name}-{}-fastir1-bounds-v{FORMAT}", os_build()))
+     } else {
+         dir.join(format!("{name}-{}-fastir{fast}-v{FORMAT}", os_build()))
+     };
+@@ -616,7 +618,15 @@ fn open_in_folder(device: u64, folder: PathBuf, budget: u64) -> Result<Archive,
+             continue;
+         }
+         hot_total += len;
+-        hot_kept.push((ShardEntry { name, len, dead: false }, None));
++        hot_kept.push((
++            ShardEntry {
++                name,
++                len,
++                dead: false,
++                from_disk: true,
++            },
++            None,
++        ));
+     }
+ 
+     let mut cold_kept: Vec<ShardEntry> = Vec::new();
+@@ -629,33 +639,40 @@ fn open_in_folder(device: u64, folder: PathBuf, budget: u64) -> Result<Archive,
+             continue;
+         }
+         cold_total += len;
+-        cold_kept.push(ShardEntry { name, len, dead: false });
++        cold_kept.push(ShardEntry {
++            name,
++            len,
++            dead: false,
++            from_disk: true,
++        });
+     }
+ 
+     let verified = load_verified(&folder);
+-    let shards = (hot_kept.len() + cold_kept.len()) as u64;
+     let bootstrap = hot_kept.is_empty() && !cold_kept.is_empty();
+-    let idle_secs = idle_evict_secs();
++    let hot_idle = env_u64("VICTORY_D3D12_ARCHIVE_IDLE_S", HOT_IDLE_SECS);
++    let cold_idle = COLD_IDLE_SECS;
+     let max_cold = max_open_cold();
+     let batch = cold_batch_size();
+     let cold_scan = cold_scan_limit();
+     eprintln!(
+-        "victorymsc: pipeline archive lazy mode: {} hot ({:.1} MB), {} cold ({:.1} MB), bootstrap={}, idle_evict={}s, max_cold={}, cold_scan={}",
++        "victorymsc: pipeline archive lazy mode: {} hot ({:.1} MB), {} cold ({:.1} MB), bootstrap={}, idle_evict=hot {}s/cold {}s, max_cold={}, cold_scan={}",
+         hot_kept.len(),
+         hot_total as f64 / 1e6,
+         cold_kept.len(),
+         cold_total as f64 / 1e6,
+         bootstrap,
+-        idle_secs,
++        hot_idle,
++        cold_idle,
+         max_cold,
+         cold_scan
+     );
+     Ok(Archive {
+         folder,
+-        shards,
+-        removed,
++        removed: AtomicU64::new(removed),
+         device,
+-        idle_evict_secs: idle_secs,
++        hot_idle: Duration::from_secs(hot_idle),
++        cold_idle: Duration::from_secs(cold_idle),
++        hot_budget,
+         max_open_cold: max_cold,
+         cold_batch: batch,
+         cold_scan_limit: cold_scan,
+@@ -669,11 +686,13 @@ fn open_in_folder(device: u64, folder: PathBuf, budget: u64) -> Result<Archive,
+             verified_dirty: false,
+             active_lookups: 0,
+             last_lookup: None,
++            last_cold_lookup: None,
+             cold_opens: 0,
+             burst_cold_hits: 0,
+             evictions: 0,
+         }),
+         open_lock: Mutex::new(()),
++        writer: Mutex::new(()),
+         run: Mutex::new(Run {
+             archive: std::ptr::null_mut(),
+             added: 0,
+@@ -772,22 +791,28 @@ unsafe fn ns_array_of(archives: &[Arc<OpenedArchive>]) -> Id {
+     }
+ }
+ 
+-struct ActiveLookupGuard<'a>(&'a Archive);
++struct ActiveLookupGuard<'a> {
++    archive: &'a Archive,
++    used_cold: bool,
++}
+ 
+ impl<'a> ActiveLookupGuard<'a> {
+     fn enter(archive: &'a Archive) -> Self {
+         let mut st = archive.lookup.lock().unwrap_or_else(|e| e.into_inner());
+         st.active_lookups += 1;
+         st.last_lookup = Some(Instant::now());
+-        Self(archive)
++        Self { archive, used_cold: false }
+     }
+ }
+ 
+ impl Drop for ActiveLookupGuard<'_> {
+     fn drop(&mut self) {
+-        let mut st = self.0.lookup.lock().unwrap_or_else(|e| e.into_inner());
++        let mut st = self.archive.lookup.lock().unwrap_or_else(|e| e.into_inner());
+         st.active_lookups = st.active_lookups.saturating_sub(1);
+         st.last_lookup = Some(Instant::now());
++        if self.used_cold {
++            st.last_cold_lookup = st.last_lookup;
++        }
+     }
+ }
+ 
+@@ -835,6 +860,7 @@ impl Archive {
+                         }
+                         None => {
+                             entry.dead = true;
++                            self.removed.fetch_add(1, Ordering::Relaxed);
+                         }
+                     }
+                 }
+@@ -863,11 +889,12 @@ impl Archive {
+         if !unsafe { responds(desc, c"setBinaryArchives:") } {
+             return std::ptr::null_mut();
+         }
+-        let _guard = ActiveLookupGuard::enter(self);
+-        let try_batch = |batch: &[Arc<OpenedArchive>], promote_on_hit: bool, make: &mut F| -> Id {
++        let mut guard = ActiveLookupGuard::enter(self);
++        let mut try_batch = |batch: &[Arc<OpenedArchive>], cold: bool, make: &mut F| -> Id {
+             if batch.is_empty() {
+                 return std::ptr::null_mut();
+             }
++            guard.used_cold |= cold;
+             // SAFETY: autorelease pool active; handles are kept alive by `batch`.
+             unsafe {
+                 let pool = objc_autoreleasePoolPush();
+@@ -875,7 +902,7 @@ impl Archive {
+                 send!(desc, c"setBinaryArchives:", array => Id; -> ());
+                 let mut error: Id = std::ptr::null_mut();
+                 let found = make(&mut error);
+-                if !found.is_null() && promote_on_hit {
++                if !found.is_null() && cold {
+                     self.promote(desc, kind);
+                 }
+                 send!(desc, c"setBinaryArchives:", std::ptr::null_mut::<c_void>() => Id; -> ());
+@@ -900,7 +927,9 @@ impl Archive {
+             let snap: Vec<Arc<OpenedArchive>> =
+                 st.open_cold.iter().map(|(_, a)| Arc::clone(a)).collect();
+             let idxs: Vec<usize> = st.open_cold.iter().map(|(i, _)| *i).collect();
+-            (snap, st.bootstrap, st.cold.len(), idxs)
++            // A damaged last hot shard leaves the same bootstrap state as a fresh folder.
++            let bootstrap = st.bootstrap || st.hot.iter().all(|(e, _)| e.dead);
++            (snap, bootstrap, st.cold.len(), idxs)
+         };
+         if !cold_snap.is_empty() {
+             let found = try_batch(&cold_snap, true, &mut make);
+@@ -1003,9 +1032,8 @@ impl Archive {
+                                 added_arcs.push(arc);
+                             }
+                             None => {
+-                                if let Some(e) = st.cold.get_mut(idx) {
+-                                    e.dead = true;
+-                                }
++                                st.cold[idx].dead = true;
++                                self.removed.fetch_add(1, Ordering::Relaxed);
+                             }
+                         }
+                     }
+@@ -1041,7 +1069,6 @@ impl Archive {
+                 .map(|(i, e)| (i, e.name.clone(), st.verified.get(&e.name).copied()))
+                 .collect()
+         };
+-        let mut released_any = false;
+         for chunk in remaining.chunks(self.cold_batch) {
+             let mut batch_items: Vec<(usize, Arc<OpenedArchive>)> = Vec::with_capacity(chunk.len());
+             for (idx, name, stamp) in chunk {
+@@ -1058,9 +1085,8 @@ impl Archive {
+                         batch_items.push((*idx, arc));
+                     }
+                     None => {
+-                        if let Some(e) = st.cold.get_mut(*idx) {
+-                            e.dead = true;
+-                        }
++                        st.cold[*idx].dead = true;
++                        self.removed.fetch_add(1, Ordering::Relaxed);
+                     }
+                 }
+             }
+@@ -1096,23 +1122,13 @@ impl Archive {
+                     }
+                     drop_list
+                 };
+-                let had_evicted = !evicted.is_empty();
+                 drop(arcs);
+                 drop(evicted);
+-                if released_any || had_evicted {
+-                    // SAFETY: returns freed libmalloc large blocks to macOS.
+-                    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+-                }
+                 self.hit();
+                 return found;
+             }
+             drop(arcs);
+             drop(batch_items);
+-            released_any = true;
+-        }
+-        if released_any {
+-            // SAFETY: returns freed libmalloc large blocks to macOS.
+-            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+         }
+         std::ptr::null_mut()
+     }
+@@ -1209,10 +1225,7 @@ impl Archive {
+         run.last = Some(now);
+     }
+ 
+-    /// Flushes `verified-shards-v1.txt` when dirty and releases opened
+-    /// `MTLBinaryArchive`s back to macOS after `idle_evict_secs` of lookup
+-    /// inactivity (calling `malloc_zone_pressure_relief` to return dirty large
+-    /// pages to the OS).
++    /// Saves verified file stamps and retires idle cold and hot lookup handles separately.
+     pub(crate) fn maintain(&self, force_evict: bool) -> usize {
+         let verified_snapshot = {
+             let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+@@ -1227,41 +1240,28 @@ impl Archive {
+             save_verified(&self.folder, &map);
+         }
+ 
+-        if !force_evict && self.idle_evict_secs == 0 {
+-            return 0;
+-        }
+-        // Wait until pending hot promotions have been serialized to disk before
+-        // evicting bootstrap cold shards.
+-        if !force_evict && self.pending() > 0 {
+-            return 0;
+-        }
+         let (dropped_hot, dropped_cold, hot_files_count) = {
+             let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+             if st.active_lookups > 0 {
+                 return 0;
+             }
+-            let has_open_hot = st.hot.iter().any(|(_, a)| a.is_some());
+-            let has_open_cold = !st.open_cold.is_empty();
+-            if !has_open_hot && !has_open_cold {
+-                return 0;
++            let due = |last: Option<Instant>, limit: Duration| {
++                force_evict || (!limit.is_zero() && last.is_some_and(|t| t.elapsed() >= limit))
++            };
++            let mut hot_out = Vec::new();
++            if due(st.last_lookup, self.hot_idle) {
++                hot_out.extend(st.hot.iter_mut().filter_map(|(_, slot)| slot.take()));
+             }
+-            if !force_evict
+-                && !st
+-                    .last_lookup
+-                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(self.idle_evict_secs))
+-            {
+-                return 0;
++            let mut cold_out = Vec::new();
++            if due(st.last_cold_lookup, self.cold_idle) {
++                cold_out = std::mem::take(&mut st.open_cold);
++                st.last_cold_lookup = None;
++                st.cold_cursor = 0;
++                st.burst_cold_hits = 0;
+             }
+-            let mut hot_out = Vec::new();
+-            for (_, slot) in &mut st.hot {
+-                if let Some(arc) = slot.take() {
+-                    hot_out.push(arc);
+-                }
++            if hot_out.is_empty() && cold_out.is_empty() {
++                return 0;
+             }
+-            let cold_out: Vec<Arc<OpenedArchive>> =
+-                st.open_cold.drain(..).map(|(_, a)| a).collect();
+-            st.cold_cursor = 0;
+-            st.burst_cold_hits = 0;
+             let live_hot = st.hot.iter().filter(|(e, _)| !e.dead).count();
+             if live_hot > 0 {
+                 st.bootstrap = false;
+@@ -1274,9 +1274,11 @@ impl Archive {
+         let total = n_hot + n_cold;
+         drop(dropped_hot);
+         drop(dropped_cold);
+-        if total > 0 {
+-            // SAFETY: returns freed libmalloc large-block magazines to macOS.
++        if n_cold > 0 {
++            // SAFETY: return cold shard pages only after dropping their lookup handles.
+             unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
++        }
++        if total > 0 {
+             eprintln!(
+                 "victorymsc: pipeline archive idle-evicted {total} shards ({n_hot} hot, {n_cold} cold); hot_tier={hot_files_count} promoted={}",
+                 PROMOTED.load(Ordering::Relaxed)
+@@ -1285,23 +1287,23 @@ impl Archive {
+         total
+     }
+ 
+-    /// Writes this run's additions as a new shard if `quiet` passed since
+-    /// the last one or `max_age` since the first (both zero: now). The
++    /// Writes a batch after the quiet interval, or any additions at the
++    /// age limit or on an explicit flush (both intervals zero). The
+     /// pipelines and bytes written, and how long it took.
+     ///
+     /// # Safety
+     /// None beyond the archive's own: callable from any thread.
+     unsafe fn write(&self, quiet: Duration, max_age: Duration) -> Result<(u64, u64, u64), String> {
++        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+         let (archive, added, n) = {
+             let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+             if run.archive.is_null() || run.added == 0 {
+                 return Ok((0, 0, 0));
+             }
+-            let policy = !quiet.is_zero() || !max_age.is_zero();
+-            let ready = !policy
+-                || run.added >= MAX_SHARD_PIPELINES
+-                || run.last.is_some_and(|t| t.elapsed() >= quiet)
+-                || run.first.is_some_and(|t| t.elapsed() >= max_age);
++            let ready = (quiet.is_zero() && max_age.is_zero())
++                || (run.added >= MIN_SHARD_PIPELINES
++                    && run.last.is_some_and(|t| t.elapsed() >= quiet))
++                || (!max_age.is_zero() && run.first.is_some_and(|t| t.elapsed() >= max_age));
+             if !ready {
+                 return Ok((0, 0, 0));
+             }
+@@ -1327,7 +1329,6 @@ impl Archive {
+         // connection mid-serialize and discard thousands of compiled pipelines.
+         // Retry transient XPC disconnections before releasing the archive.
+         let written = {
+-            let _pause = crate::pipeline::pause_compiles_for_serialize();
+             let mut last_err = None;
+             for attempt in 0..3u32 {
+                 if attempt > 0 {
+@@ -1339,13 +1340,17 @@ impl Archive {
+                 let why = unsafe {
+                     let pool = objc_autoreleasePoolPush();
+                     let mut error: Id = std::ptr::null_mut();
+-                    let ok = send!(
+-                        archive,
+-                        c"serializeToURL:error:",
+-                        file_url(&part) => Id,
+-                        &raw mut error => *mut Id;
+-                        -> i8
+-                    ) != 0;
++                    let url = file_url(&part);
++                    let ok = {
++                        let _pause = crate::pipeline::pause_compiles_for_serialize();
++                        send!(
++                            archive,
++                            c"serializeToURL:error:",
++                            url => Id,
++                            &raw mut error => *mut Id;
++                            -> i8
++                        ) != 0
++                    };
+                     let why = (!ok).then(|| describe(error));
+                     objc_autoreleasePoolPop(pool);
+                     why
+@@ -1376,7 +1381,6 @@ impl Archive {
+             // SAFETY: releasing the archive we own once all serialize attempts finish.
+             unsafe {
+                 send!(archive, c"release"; -> ());
+-                malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+             }
+             last_err
+         };
+@@ -1394,7 +1398,15 @@ impl Archive {
+         })();
+         match finished {
+             Ok((shard_name, len, stamp)) => {
+-                {
++                if len > self.hot_budget {
++                    let _ = std::fs::remove_file(self.folder.join(&shard_name));
++                    return Err(format!(
++                        "{added} pipelines exceed the hot archive budget in a single shard"
++                    ));
++                }
++                // snapshot_hot opens by index. Keep the index stable while it does I/O.
++                let _io = self.open_lock.lock().unwrap_or_else(|e| e.into_inner());
++                let excess = {
+                     let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+                     st.hot.insert(
+                         0,
+@@ -1403,12 +1415,26 @@ impl Archive {
+                                 name: shard_name.clone(),
+                                 len,
+                                 dead: false,
++                                from_disk: false,
+                             },
+                             None,
+                         ),
+                     );
+                     st.verified.insert(shard_name, stamp);
+                     st.verified_dirty = true;
++                    let mut total: u64 = st.hot.iter().map(|(e, _)| e.len).sum();
++                    let mut excess = Vec::new();
++                    while st.hot.len() > MAX_HOT_SHARDS || total > self.hot_budget {
++                        let (entry, handle) = st.hot.pop().expect("over hot budget");
++                        total -= entry.len;
++                        st.verified.remove(&entry.name);
++                        excess.push((entry, handle));
++                    }
++                    excess
++                };
++                drop(_io);
++                for (entry, _) in excess {
++                    let _ = std::fs::remove_file(self.folder.join(entry.name));
+                 }
+                 Ok((added, len, started.elapsed().as_millis() as u64))
+             }
+@@ -1438,8 +1464,17 @@ fn report_once(why: &str) {
+ 
+ /// Fills `p`'s counts.
+ fn counts(p: &mut ArchiveParams, a: &Archive) {
+-    p.shards = a.shards;
+-    p.removed = a.removed;
++    {
++        let st = a.lookup.lock().unwrap_or_else(|e| e.into_inner());
++        p.shards = st
++            .hot
++            .iter()
++            .map(|(e, _)| e)
++            .chain(st.cold.iter())
++            .filter(|e| e.from_disk && !e.dead)
++            .count() as u64;
++        p.removed = a.removed.load(Ordering::Relaxed);
++    }
+     p.hits = HITS.load(Ordering::Relaxed);
+     p.misses = MISSES.load(Ordering::Relaxed);
+     p.added = ADDED.load(Ordering::Relaxed);
+@@ -1482,10 +1517,11 @@ pub unsafe fn request(p: &mut ArchiveParams) -> Result<(), String> {
+                         failed = Some(why);
+                         Archive {
+                             folder: PathBuf::new(),
+-                            shards: 0,
+-                            removed: 0,
++                            removed: AtomicU64::new(0),
+                             device: 0,
+-                            idle_evict_secs: 0,
++                            hot_idle: Duration::ZERO,
++                            cold_idle: Duration::ZERO,
++                            hot_budget: 0,
+                             max_open_cold: DEFAULT_MAX_OPEN_COLD,
+                             cold_batch: DEFAULT_COLD_BATCH,
+                             cold_scan_limit: 0,
+@@ -1499,11 +1535,13 @@ pub unsafe fn request(p: &mut ArchiveParams) -> Result<(), String> {
+                                 verified_dirty: false,
+                                 active_lookups: 0,
+                                 last_lookup: None,
++                                last_cold_lookup: None,
+                                 cold_opens: 0,
+                                 burst_cold_hits: 0,
+                                 evictions: 0,
+                             }),
+                             open_lock: Mutex::new(()),
++                            writer: Mutex::new(()),
+                             run: Mutex::new(Run {
+                                 archive: std::ptr::null_mut(),
+                                 added: 0,
+@@ -1836,13 +1874,26 @@ mod tests {
+             });
+             assert!(!pso1.is_null(), "Run 1 cold lookup must hit");
+             send!(pso1, c"release"; -> ());
+-            assert_eq!(a1.pending(), 1, "cold hit must promote into hot run archive");
++            assert_eq!(
++                a1.pending(),
++                1,
++                "cold hit must promote into hot run archive"
++            );
+ 
+-            // Serialize hot shard `h*.mtlar` and force idle eviction.
++            // A single quiet promotion stays pending until an explicit flush.
++            assert_eq!(
++                a1.write(Duration::ZERO, Duration::from_secs(180))
++                    .unwrap()
++                    .0,
++                0
++            );
++            // Serialize a hot shard and let cold handles reach their idle deadline.
+             let (written, bytes, _) = a1.write(Duration::ZERO, Duration::ZERO).unwrap();
+             assert_eq!(written, 1);
+             assert!(bytes > 0);
+-            let evicted = a1.maintain(true);
++            // Recent hot-only traffic does not extend a cold shard's deadline.
++            a1.lookup.lock().unwrap().last_cold_lookup = Some(Instant::now() - a1.cold_idle);
++            let evicted = a1.maintain(false);
+             assert_eq!(evicted, 1, "cold shard must evict on idle");
+             {
+                 let st = a1.lookup.lock().unwrap();
+@@ -1852,7 +1903,8 @@ mod tests {
+             }
+ 
+             // Run 2: open same folder -> finds hot shard, hits with ZERO cold shard opens!
+-            let a2 = open_in_folder(device as u64, tmp.clone(), 4096 << 20).unwrap();
++            let mut a2 = open_in_folder(device as u64, tmp.clone(), 4096 << 20).unwrap();
++            a2.hot_idle = Duration::from_secs(HOT_IDLE_SECS);
+             {
+                 let st = a2.lookup.lock().unwrap();
+                 assert!(!st.bootstrap);
+@@ -1860,14 +1912,15 @@ mod tests {
+                 assert_eq!(st.cold.len(), 1);
+                 assert!(!st.verified.is_empty(), "verified cache must persist across runs");
+             }
+-            let pso2 = a2.lookup_pso(desc, Kind::Compute, |e| {
++            let make_hot = |e: &mut Id| {
+                 send!(
+                     device,
+                     c"newComputePipelineStateWithDescriptor:options:reflection:error:",
+                     desc => Id, FAIL_ON_MISS => u64, std::ptr::null_mut::<Id>() => *mut Id, e as *mut Id => *mut Id;
+                     -> Id
+                 )
+-            });
++            };
++            let pso2 = a2.lookup_pso(desc, Kind::Compute, make_hot);
+             assert!(!pso2.is_null(), "Run 2 hot lookup must hit");
+             send!(pso2, c"release"; -> ());
+             assert_eq!(a2.pending(), 0, "hot hit must not re-promote");
+@@ -1903,7 +1956,40 @@ mod tests {
+             send!(desc2, c"release"; -> ());
+             send!(func2, c"release"; -> ());
+             send!(sp2.library as Id, c"release"; -> ());
+-            assert_eq!(a2.maintain(true), 1, "hot shard must evict on idle");
++            a2.lookup.lock().unwrap().last_lookup = Some(Instant::now() - a2.cold_idle);
++            assert_eq!(
++                a2.maintain(false),
++                0,
++                "short idle must keep hot handles open"
++            );
++            a2.lookup.lock().unwrap().last_lookup = Some(Instant::now() - Duration::from_secs(30));
++            assert_eq!(a2.maintain(false), 1, "release the hot handle after 30 idle seconds");
++            assert!(a2.lookup.lock().unwrap().hot[0].1.is_none());
++            let reopened = a2.lookup_pso(desc, Kind::Compute, make_hot);
++            assert!(!reopened.is_null(), "the next lookup must still hit the on-disk hot shard");
++            send!(reopened, c"release"; -> ());
++            assert_eq!(a2.pending(), 0, "reopening a hot shard must not schedule a write");
++            a2.hot_idle = Duration::ZERO;
++            a2.lookup.lock().unwrap().last_lookup = Some(Instant::now() - Duration::from_secs(300));
++            assert_eq!(a2.maintain(false), 0, "zero disables hot idle eviction");
++            assert!(a2.lookup.lock().unwrap().hot[0].1.is_some());
++
++            // Exercise the writer through real Metal additions with an elapsed quiet interval.
++            let batches = open_in_folder(device as u64, tmp.join("batches"), 4096 << 20).unwrap();
++            let quiet = Duration::from_secs(15);
++            let age = Duration::from_secs(180);
++            for _ in 0..MIN_SHARD_PIPELINES - 1 {
++                batches.add(desc, Kind::Compute);
++            }
++            batches.run.lock().unwrap().last = Some(Instant::now() - quiet);
++            assert_eq!(batches.write(quiet, age).unwrap().0, 0);
++            batches.add(desc, Kind::Compute);
++            assert_eq!(batches.write(quiet, age).unwrap().0, 0);
++            batches.run.lock().unwrap().last = Some(Instant::now() - quiet);
++            assert_eq!(batches.write(quiet, age).unwrap().0, MIN_SHARD_PIPELINES);
++            batches.add(desc, Kind::Compute);
++            batches.run.lock().unwrap().first = Some(Instant::now() - age);
++            assert_eq!(batches.write(quiet, age).unwrap().0, 1);
+ 
+             send!(desc, c"release"; -> ());
+             send!(func, c"release"; -> ());
+diff --git a/crates/victorymsc-unix/src/residency.rs b/crates/victorymsc-unix/src/residency.rs
+index a1d3b26675c285eaaad986791c532635ea14e0f5..853e5c7dd708a8e0516078baa36e3d6c005575d2 100644
+--- a/crates/victorymsc-unix/src/residency.rs
++++ b/crates/victorymsc-unix/src/residency.rs
+@@ -1,4 +1,4 @@
+-//! Residency: one `MTLResidencySet` per queue holds every allocation the
++//! Residency: queue-attached `MTLResidencySet`s hold the allocations the
+ //! Windows side made, so command buffers need no `useResource` per draw
+ //! (#221: the stalls under D3DMetal look like residency). Additions and
+ //! removals come in batches and are committed together.
+@@ -57,6 +57,9 @@ pub unsafe fn apply(p: &mut ResidencyParams) -> Result<(), String> {
+                 if set.is_null() {
+                     return Err(describe(error));
+                 }
++                // Queue attachment covers every submitted command buffer. For these
++                // process-lifetime sets, requestResidency would also request wired
++                // allocations while the queue is idle, outside its working period.
+                 send!(p.queue as Id, c"addResidencySet:", set => Id; -> ());
+                 p.set = set as u64;
+             }
+diff --git a/crates/victorymsc-unix/src/rt.rs b/crates/victorymsc-unix/src/rt.rs
+index 2b066e3c5ae2816919c9781dfb2d2b390049cb1b..4b525f32c0cf68b17372aec188010bb672498371 100644
+--- a/crates/victorymsc-unix/src/rt.rs
++++ b/crates/victorymsc-unix/src/rt.rs
+@@ -199,6 +199,14 @@ unsafe fn make_tlas_descriptor(
+             let desc = send!(cls, c"descriptor"; -> Id);
+             send!(desc, c"setUsage:", usage => u64; -> ());
+             send!(desc, c"setInstanceCount:", 0u64 => u64; -> ());
++            if has_buffers {
++                if inst_buf == 0 {
++                    return Err("empty TLAS build requires a descriptor buffer".into());
++                }
++                send!(desc, c"setInstanceDescriptorBuffer:", inst_buf as Id => Id; -> ());
++                send!(desc, c"setInstanceDescriptorBufferOffset:", inst_off => u64; -> ());
++                send!(desc, c"setInstancedAccelerationStructures:", send!(objc_getClass(c"NSArray".as_ptr()), c"array"; -> Id) => Id; -> ());
++            }
+             return Ok(desc);
+         }
+         let cls = objc_getClass(c"MTLIndirectInstanceAccelerationStructureDescriptor".as_ptr());
+diff --git a/crates/victorymsc-unix/src/sizes.rs b/crates/victorymsc-unix/src/sizes.rs
+index c7f0ab465404a8d6aeaeb86f19803dce75657fac..3345c5c1063415e6520692904bc6798a73074dd4 100644
+--- a/crates/victorymsc-unix/src/sizes.rs
++++ b/crates/victorymsc-unix/src/sizes.rs
+@@ -22,7 +22,7 @@ pub struct SizeParams {
+     pub mips: u32,
+     pub samples: u32,
+     pub usage: u32,
+-    /// In: `MTLResourceOptions` (storage mode and the rest).
++    /// In: `MTLResourceOptions` for buffer queries. Placement textures use the heap options.
+     pub options: u64,
+     /// In: a buffer's bytes.
+     pub length: u64,
+@@ -58,7 +58,7 @@ const PRIVATE_TRACKED: u64 = 0x220;
+ ///
+ /// # Safety
+ /// An autorelease pool is in place.
+-unsafe fn texture_descriptor(p: &SizeParams, options: u64) -> Id {
++unsafe fn texture_descriptor(p: &SizeParams) -> Id {
+     // SAFETY: MTLTextureDescriptor methods with their signatures.
+     unsafe {
+         let class = objc_getClass(c"MTLTextureDescriptor".as_ptr());
+@@ -72,7 +72,7 @@ unsafe fn texture_descriptor(p: &SizeParams, options: u64) -> Id {
+         send!(d, c"setMipmapLevelCount:", u64::from(p.mips.max(1)) => u64; -> ());
+         send!(d, c"setSampleCount:", u64::from(p.samples.max(1)) => u64; -> ());
+         send!(d, c"setUsage:", u64::from(p.usage) => u64; -> ());
+-        send!(d, c"setResourceOptions:", options => u64; -> ());
++        send!(d, c"setResourceOptions:", PRIVATE_TRACKED => u64; -> ());
+         send!(d, c"setAllowGPUOptimizedContents:", false => bool; -> ());
+         d
+     }
+@@ -81,7 +81,7 @@ unsafe fn texture_descriptor(p: &SizeParams, options: u64) -> Id {
+ /// Handles unix call 7 (`SizeParams`):
+ /// - `kind == 0`: buffer `heapBufferSizeAndAlignWithLength:options:` -> `(size, align)`
+ /// - `kind == 1`: texture `heapTextureSizeAndAlignWithDescriptor:` -> `(size, align)`
+-/// - `kind == 2`: create a private untracked `MTLHeapTypePlacement` heap of `length` bytes on
++/// - `kind == 2`: create a private tracked `MTLHeapTypePlacement` heap of `length` bytes on
+ ///   `device` -> `size = id<MTLHeap>`, `align = heap.size`
+ /// - `kind == 3`: create a placed texture inside `id<MTLHeap>` (`device`) at byte offset `length`
+ ///   -> `size = id<MTLTexture>`, `align = gpuResourceID._impl`
+@@ -112,7 +112,7 @@ pub unsafe fn size_and_align(p: &mut SizeParams) -> Result<(), String> {
+                 }
+             }
+             1 => {
+-                let d = texture_descriptor(p, p.options);
++                let d = texture_descriptor(p);
+                 let got = send!(
+                     p.device as Id,
+                     c"heapTextureSizeAndAlignWithDescriptor:",
+@@ -130,15 +130,10 @@ pub unsafe fn size_and_align(p: &mut SizeParams) -> Result<(), String> {
+             }
+             2 => {
+                 let size = p.length.max(4096);
+-                let opts = if p.options != 0 {
+-                    p.options
+-                } else {
+-                    PRIVATE_TRACKED
+-                };
+                 let class = objc_getClass(c"MTLHeapDescriptor".as_ptr());
+                 let hd = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
+                 send!(hd, c"setType:", HEAP_TYPE_PLACEMENT => i64; -> ());
+-                send!(hd, c"setResourceOptions:", opts => u64; -> ());
++                send!(hd, c"setResourceOptions:", PRIVATE_TRACKED => u64; -> ());
+                 send!(hd, c"setSize:", size => u64; -> ());
+                 let heap = send!(p.device as Id, c"newHeapWithDescriptor:", hd => Id; -> Id);
+                 send!(hd, c"release"; -> ());
+@@ -152,12 +147,7 @@ pub unsafe fn size_and_align(p: &mut SizeParams) -> Result<(), String> {
+                 }
+             }
+             3 => {
+-                let opts = if p.options != 0 {
+-                    p.options
+-                } else {
+-                    PRIVATE_TRACKED
+-                };
+-                let d = texture_descriptor(p, opts);
++                let d = texture_descriptor(p);
+                 let tex = send!(
+                     p.device as Id,
+                     c"newTextureWithDescriptor:offset:",
+@@ -241,6 +231,7 @@ mod tests {
+                 device: heap as u64,
+                 kind: 3,
+                 length: 0,
++                options: 0x120, // older Windows bridges supplied private + untracked here
+                 ..q_color
+             };
+             size_and_align(&mut p_color).unwrap();
+@@ -257,6 +248,58 @@ mod tests {
+             assert_ne!(p_depth.size, 0);
+             assert_ne!(p_depth.align, 0);
+ 
++            for object in [heap, p_color.size as Id, p_depth.size as Id] {
++                assert_eq!(send!(object, c"storageMode"; -> u64), 2); // Private
++                assert_eq!(send!(object, c"hazardTrackingMode"; -> u64), 2); // Tracked
++            }
++            for texture in [p_color.size, p_depth.size] {
++                assert_eq!(send!(texture as Id, c"heap"; -> Id), heap);
++                assert_eq!(send!(texture as Id, c"heapOffset"; -> u64), 0);
++            }
++            // Switch between the overlapping allocations across actual render passes.
++            let queue = send!(dev, c"newCommandQueue"; -> Id);
++            let fence = send!(dev, c"newFence"; -> Id);
++            let cb = send!(queue, c"commandBuffer"; -> Id);
++            let pass_cls = objc_getClass(c"MTLRenderPassDescriptor".as_ptr());
++            let depth_pass = send!(pass_cls, c"renderPassDescriptor"; -> Id);
++            let depth = send!(depth_pass, c"depthAttachment"; -> Id);
++            send!(depth, c"setTexture:", p_depth.size as Id => Id; -> ());
++            send!(depth, c"setLoadAction:", 2u64 => u64; -> ()); // Clear
++            send!(depth, c"setStoreAction:", 1u64 => u64; -> ()); // Store
++            send!(depth, c"setClearDepth:", 0.25f64 => f64; -> ());
++            let enc = send!(cb, c"renderCommandEncoderWithDescriptor:", depth_pass => Id; -> Id);
++            send!(enc, c"updateFence:afterStages:", fence => Id, 2u64 => u64; -> ());
++            send!(enc, c"endEncoding"; -> ());
++
++            let color_pass = send!(pass_cls, c"renderPassDescriptor"; -> Id);
++            let colors = send!(color_pass, c"colorAttachments"; -> Id);
++            let color = send!(colors, c"objectAtIndexedSubscript:", 0u64 => u64; -> Id);
++            send!(color, c"setTexture:", p_color.size as Id => Id; -> ());
++            send!(color, c"setLoadAction:", 2u64 => u64; -> ());
++            send!(color, c"setStoreAction:", 1u64 => u64; -> ());
++            #[repr(C)]
++            struct ClearColor(f64, f64, f64, f64);
++            send!(color, c"setClearColor:", ClearColor(0., 1., 0., 1.) => ClearColor; -> ());
++            let enc = send!(cb, c"renderCommandEncoderWithDescriptor:", color_pass => Id; -> Id);
++            send!(enc, c"waitForFence:beforeStages:", fence => Id, 1u64 => u64; -> ());
++            send!(enc, c"endEncoding"; -> ());
++            let readback =
++                send!(dev, c"newBufferWithLength:options:", 256u64 => u64, 0u64 => u64; -> Id);
++            let blit = send!(cb, c"blitCommandEncoder"; -> Id);
++            #[repr(C)]
++            struct Extent(u64, u64, u64);
++            send!(blit, c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
++                p_color.size as Id => Id, 0u64 => u64, 0u64 => u64, Extent(0, 0, 0) => Extent,
++                Extent(1, 1, 1) => Extent, readback => Id, 0u64 => u64, 256u64 => u64, 256u64 => u64; -> ());
++            send!(blit, c"endEncoding"; -> ());
++            send!(cb, c"commit"; -> ());
++            send!(cb, c"waitUntilCompleted"; -> ());
++            assert_eq!(send!(cb, c"status"; -> u64), 4); // Completed
++            let pixel = send!(readback, c"contents"; -> *const [u16; 4]);
++            assert_eq!(*pixel, [0, 0x3c00, 0, 0x3c00]); // RGBA16Float green
++            send!(readback, c"release"; -> ());
++            send!(fence, c"release"; -> ());
++            send!(queue, c"release"; -> ());
+             send!(p_color.size as Id, c"release"; -> ());
+             send!(p_depth.size as Id, c"release"; -> ());
+             send!(heap, c"release"; -> ());
+diff --git a/docs/macos.md b/docs/macos.md
+index c2933f1930d392c562c0f59e5596f5719a0895c4..318200eef7e0dc16f7dcaeb3d29764ff2f7f4f45 100644
+--- a/docs/macos.md
++++ b/docs/macos.md
+@@ -529,7 +529,7 @@ None of these changes the default, except `VICTORY_OUTPUT`, which sets the title
+ | `VICTORY_UPSCALER=<6\|7>` | Makes the title pick its own upscaler (6) or FidelityFX (7). On Series S with `VICTORY_OUTPUT=1280x720`, FSR4 refuses the size ("maxUpscaleSize must be 1920x1080") and the title crashes with a divide by zero about a minute later; with `VICTORY_UPSCALER=6` it runs (M4, 16 GB). |
+ | `VICTORY_TARGET_POOL_MB=<MiB>` | 1 to 4095: the size of the title's pool for the textures it creates itself (render targets; 2,199 MiB on Series X, 1,277 MiB on Series S), in place of the loader's own choice: the console's size, made larger by the pixels rendered over the console's when the switches render more than the console does (see "Rendering more than the console does"). `0` leaves the console's size. |
+ | `VICTORY_TARGET_PAGES_MB=<MiB>` | 1 to 4095: the 64 KiB pages the title's render targets share by lifetime (710 MiB on Series X, 297 MiB on Series S), in place of the loader's own choice, which grows them with the pixels rendered as `VICTORY_TARGET_POOL_MB`'s pool. `0` leaves the console's count. |
+-| `VICTORY_D3D12_PIPELINE_ARCHIVE=<folder>` | Off by default. On VIne's own D3D12, Metal pipeline states are kept across runs in `MTLBinaryArchive` shards in the folder (a Windows path such as `Z:\Users\…`, or a unix one), one subfolder per GPU and OS build: each pipeline is looked up there first (with `MTLPipelineOptionFailOnBinaryArchiveMiss`), and one Metal has to compile is added to this run's shard, written 5 s after the last of a burst (`VICTORY_D3D12_PIPELINE_ARCHIVE_QUIET_S`), 60 s after the first unwritten one, and when the last device is released. Metal's own cache did not keep a converted shader's pipeline from one run to the next (each compiled again, ~0.3 s, up to ~1.9 s); found in a shard one takes ~0.1 ms. Metal finds a pipeline by its functions' code and whole description, so a changed shader or state is not found and compiles as without the archive; what is found is the code Metal compiled for it. Each shard's name carries a digest of its bytes, checked before Metal opens it (Metal itself takes a shard with bytes changed inside a pipeline's code); a shard that fails the check or that Metal refuses is removed. `VICTORY_D3D12_PIPELINE_ARCHIVE_MB` (4096) bounds what is kept, the newest first. The log says how many shards were opened, and at each write how many pipelines were found and compiled, and how long each took (`crates/victory-d3d12/src/archive.rs`, `crates/victorymsc-unix/src/archive.rs`; needs `tools/macos/build-victorymsc.sh` of this version). |
++| `VICTORY_D3D12_PIPELINE_ARCHIVE=<folder>` | Off by default. On VIne's own D3D12, Metal pipeline states are kept across runs in `MTLBinaryArchive` shards in the folder (a Windows path such as `Z:\Users\…`, or a unix one), one subfolder per GPU and OS build: each pipeline is looked up there first (with `MTLPipelineOptionFailOnBinaryArchiveMiss`), and one Metal has to compile is added to this run's shard, written after 32 additions and 15 idle seconds (`VICTORY_D3D12_PIPELINE_ARCHIVE_QUIET_S`). Smaller batches flush after 180 seconds by default, on explicit write, or at last-device release. Hot archive handles close after 30 idle seconds by default. Set `VICTORY_D3D12_ARCHIVE_IDLE_S` to change the interval, or to 0 to keep them open. The next lookup reopens the on-disk hot shards. Cold handles expire 10 seconds after their last cold lookup. FAST_IR mode 1 reuses `fastir1-v1` by default; setting `VICTORY_MSC_BOUNDS_CHECK=1` opts into `BoundsCheck` under a separate `fastir1-bounds-v1` archive and shader-cache key. Metal's own cache did not keep a converted shader's pipeline from one run to the next (each compiled again, ~0.3 s, up to ~1.9 s); found in a shard one takes ~0.1 ms. Metal finds a pipeline by its functions' code and whole description, so a changed shader or state is not found and compiles as without the archive; what is found is the code Metal compiled for it. Each shard's name carries a digest of its bytes, checked before Metal opens it (Metal itself takes a shard with bytes changed inside a pipeline's code); a shard that fails the check or that Metal refuses is removed. `VICTORY_D3D12_PIPELINE_ARCHIVE_MB` (4096) bounds what is kept, the newest first. The log says how many shards were opened, and at each write how many pipelines were found and compiled, and how long each took (`crates/victory-d3d12/src/archive.rs`, `crates/victorymsc-unix/src/archive.rs`; needs `tools/macos/build-victorymsc.sh` of this version). |
+ | `VICTORY_CAP_BARRIERS=1` | Refuses a shader that has an `s_barrier` a lane may miss at a capped loop's iteration limit (the lane leaves the program there while the others wait), and a wave64 compute shader on a host of 32-lane waves whose two halves pass each other values after such a loop (those pass through group barriers too). Off by default: the refusal left the tile-list, lighting and temporal anti-aliasing programs out and the world was drawn black on M3 Max and M5 Pro Macs (#497), and keeping their barrier, as before, drew it. Turn it on to look for a hang that those barriers may cause. |
+ | `VICTORY_STEP_OVER=pool` | Steps over the title's "no free element" traps: an `int3` followed by `xor r, r`, the shape of a full fixed-size pool's allocator, whose caller then gets the NULL it already checks for. Series 1.0.2.1 hits one at `+0x5149aec` (the instance lists' pool, #698) about 20 minutes into the opening when frames take seconds. A list of hex offsets also works. The steps are logged at the first three and at powers of two; while they go on, one more line at most once a second gives the steps since the last such line, with the offset and the running count, so a log shows when they came. |
+ | `VICTORY_WINDOW_SECONDARY=1` | Opens the game window on the only non-primary display. |
+diff --git a/tools/macos/stage-metal-overlay.sh b/tools/macos/stage-metal-overlay.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..cee42960f7a8b7bcc3726151bea56551671031d8
+--- /dev/null
++++ b/tools/macos/stage-metal-overlay.sh
+@@ -0,0 +1,79 @@
++#!/bin/bash
++# Install the release products into the configured runtime and its CrossOver Wine.
++# A local verification bundle may also request its own prefix with --test-prefix.
++set -eo pipefail
++: "${LARP_MAC_ROOT:?source larp-mac/env.sh first}"
++source "$LARP_MAC_ROOT/env.sh"
++repo="$(cd "$(dirname "$0")/../.." && pwd)"
++overlay="$LARP_MAC_ROOT/runtime/metal-overlay"
++wine="$repo/target/wine-cx"
++win="$repo/target/x86_64-pc-windows-gnullvm/release"
++mac="$repo/target/x86_64-apple-darwin/release"
++fx="$repo/target/victoryfx"
++prefixes=("$LARP_MAC_ROOT/runtime/wineprefix-larp")
++if [[ $# -eq 2 && $1 == --test-prefix ]]; then
++    prefixes+=("$2")
++elif [[ $# -ne 0 ]]; then
++    echo "usage: $0 [--test-prefix path]" >&2
++    exit 2
++fi
++
++work="$(mktemp -d "$repo/target/stage-metal.XXXXXX")"
++sources=()
++destinations=()
++temps=()
++cleanup() {
++    for temp in "${temps[@]}"; do rm -f "$temp"; done
++    rm -rf "$work"
++}
++trap cleanup EXIT
++
++# Keep the original release PE available for other consumers.
++cp -p "$win/victorymsc.dll" "$work/victorymsc.dll"
++"$wine/bin/winebuild" --builtin "$work/victorymsc.dll"
++printf 'Wine builtin DLL\0' >"$work/marker"
++
++add() {
++    sources+=("$1")
++    destinations+=("$2")
++}
++
++bridge() {
++    local source="$1" arch="$2" name="$3" prefix
++    add "$source" "$overlay/$name"
++    add "$source" "$overlay/$arch/$name"
++    add "$source" "$wine/lib/wine/$arch/$name"
++    if [[ $arch == x86_64-windows ]]; then
++        dd if="$source" of="$work/actual-marker" bs=1 skip=64 count=17 2>/dev/null
++        cmp -s "$work/marker" "$work/actual-marker"
++        for prefix in "${prefixes[@]}"; do
++            add "$source" "$prefix/drive_c/windows/system32/$name"
++        done
++    fi
++}
++
++add "$win/victory_d3d12.dll" "$win/d3d12.dll"
++add "$win/victory_d3d12.dll" "$overlay/d3d12.dll"
++add "$win/victory_dxgi.dll" "$win/dxgi.dll"
++add "$win/victory_dxgi.dll" "$overlay/dxgi.dll"
++bridge "$mac/libvictorymsc_unix.dylib" x86_64-unix victorymsc.so
++bridge "$fx/x86_64-unix/victoryfx.so" x86_64-unix victoryfx.so
++bridge "$work/victorymsc.dll" x86_64-windows victorymsc.dll
++bridge "$fx/x86_64-windows/victoryfx.dll" x86_64-windows victoryfx.dll
++
++# Prepare and compare every copy before replacing the first installed path.
++for i in "${!sources[@]}"; do
++    dest="${destinations[i]}"
++    temp="$(mktemp "${dest%/*}/.${dest##*/}.XXXXXX")"
++    temps+=("$temp")
++    cp -p "${sources[i]}" "$temp"
++    cmp -s "${sources[i]}" "$temp"
++done
++for i in "${!temps[@]}"; do
++    mv -f "${temps[i]}" "${destinations[i]}"
++done
++for i in "${!sources[@]}"; do
++    dest="${destinations[i]}"
++    cmp -s "${sources[i]}" "$dest"
++    printf '%s | %s bytes | cmp OK\n' "$dest" "$(stat -f %z "$dest")"
++done

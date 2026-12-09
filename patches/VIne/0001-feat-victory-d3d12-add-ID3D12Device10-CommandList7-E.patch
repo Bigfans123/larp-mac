@@ -1,0 +1,1091 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:22:27 +0800
+Subject: [PATCH 1/9] feat(victory-d3d12): add ID3D12Device10, CommandList7
+ Enhanced Barriers, and UMA DEFAULT buffer heaps for larp
+
+---
+ crates/victory-d3d12/src/features.rs          | 109 ++++
+ crates/victory-d3d12/src/lib.rs               |  10 +-
+ crates/victory-d3d12/src/memheap.rs           |  27 +-
+ crates/victory-d3d12/src/msvc.rs              |  33 +-
+ crates/victory-d3d12/src/resource.rs          |  46 +-
+ crates/victory-d3d12/src/stubs.rs             | 481 +++++++++++++++++-
+ crates/victory-d3d12/src/tiles/heap_tests.rs  |   2 +-
+ .../victory-d3d12/tests/enhanced_barriers.rs  | 186 +++++++
+ 8 files changed, 864 insertions(+), 30 deletions(-)
+ create mode 100644 crates/victory-d3d12/tests/enhanced_barriers.rs
+
+diff --git a/crates/victory-d3d12/src/features.rs b/crates/victory-d3d12/src/features.rs
+index ea1e97d74b9fff511f12123b5846dd3b86f6cf7a..76e6725db6f22dd7b8c519d17acf6b7a691e2903 100644
+--- a/crates/victory-d3d12/src/features.rs
++++ b/crates/victory-d3d12/src/features.rs
+@@ -56,10 +56,44 @@ pub unsafe fn check(
+                 d.HighestShaderModel = D3D_SHADER_MODEL_6_6;
+             }
+         }),
++        D3D12_FEATURE_D3D12_OPTIONS2 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS2, |d| {
++            *d = D3D12_FEATURE_DATA_D3D12_OPTIONS2 {
++                DepthBoundsTestSupported: false.into(),
++                ProgrammableSamplePositionsTier: D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED,
++            };
++        }),
++        D3D12_FEATURE_D3D12_OPTIONS5 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS5, |d| {
++            *d = D3D12_FEATURE_DATA_D3D12_OPTIONS5 {
++                SRVOnlyTiledResourceTier3: false.into(),
++                RenderPassesTier: D3D12_RENDER_PASS_TIER_0,
++                RaytracingTier: D3D12_RAYTRACING_TIER_NOT_SUPPORTED,
++            };
++        }),
+         D3D12_FEATURE_D3D12_OPTIONS7 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS7, |d| {
+             d.MeshShaderTier = D3D12_MESH_SHADER_TIER_1;
+             d.SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+         }),
++        D3D12_FEATURE_D3D12_OPTIONS8 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS8, |d| {
++            d.UnalignedBlockTexturesSupported = false.into();
++        }),
++        D3D12_FEATURE_D3D12_OPTIONS12 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS12, |d| {
++            *d = D3D12_FEATURE_DATA_D3D12_OPTIONS12 {
++                MSPrimitivesPipelineStatisticIncludesCulledPrimitives: D3D12_TRI_STATE_UNKNOWN,
++                EnhancedBarriersSupported: true.into(),
++                // Every Metal texture is created with `MTLTextureUsagePixelFormatView`.
++                RelaxedFormatCastingSupported: true.into(),
++            };
++        }),
++        D3D12_FEATURE_D3D12_OPTIONS16 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS16, |d| {
++            *d = D3D12_FEATURE_DATA_D3D12_OPTIONS16 {
++                DynamicDepthBiasSupported: false.into(),
++                // Unified memory: every shared MTLBuffer is both CPU-mappable and GPU-accessible.
++                GPUUploadHeapSupported: true.into(),
++            };
++        }),
++        D3D12_FEATURE_FORMAT_INFO => fill!(D3D12_FEATURE_DATA_FORMAT_INFO, |d| {
++            d.PlaneCount = format_plane_count(d.Format);
++        }),
+         D3D12_FEATURE_FORMAT_SUPPORT => fill!(D3D12_FEATURE_DATA_FORMAT_SUPPORT, |d| {
+             (d.Support1, d.Support2) = format_support(d.Format);
+         }),
+@@ -155,10 +189,85 @@ fn format_support(
+     (one, two)
+ }
+ 
++/// Number of planes D3D12 assigns to `format` (`D3D12_FEATURE_FORMAT_INFO`):
++/// 2 for combined depth-stencil formats (and their typeless/aspect views),
++/// 1 for other supported formats, 0 for unknown ones.
++fn format_plane_count(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> u8 {
++    use windows::Win32::Graphics::Dxgi::Common::*;
++    match format {
++        DXGI_FORMAT_D24_UNORM_S8_UINT
++        | DXGI_FORMAT_R24G8_TYPELESS
++        | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
++        | DXGI_FORMAT_X24_TYPELESS_G8_UINT
++        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
++        | DXGI_FORMAT_R32G8X24_TYPELESS
++        | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
++        | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT => 2,
++        f if crate::formats::of(f).is_some() => 1,
++        _ => 0,
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn enhanced_barriers_and_format_info_are_reported() {
++        use windows::Win32::Graphics::Dxgi::Common::*;
++        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
++        // SAFETY: struct matches D3D12_FEATURE_D3D12_OPTIONS12.
++        unsafe {
++            check(
++                D3D12_FEATURE_D3D12_OPTIONS12,
++                (&raw mut o12).cast(),
++                size_of_val(&o12) as u32,
++            )
++        }
++        .unwrap();
++        assert!(o12.EnhancedBarriersSupported.as_bool());
++        assert!(o12.RelaxedFormatCastingSupported.as_bool());
++
++        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
++        // SAFETY: struct matches D3D12_FEATURE_D3D12_OPTIONS5.
++        unsafe {
++            check(
++                D3D12_FEATURE_D3D12_OPTIONS5,
++                (&raw mut o5).cast(),
++                size_of_val(&o5) as u32,
++            )
++        }
++        .unwrap();
++        assert_eq!(o5.RaytracingTier, D3D12_RAYTRACING_TIER_NOT_SUPPORTED);
++
++        let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
++        // SAFETY: struct matches D3D12_FEATURE_D3D12_OPTIONS16.
++        unsafe {
++            check(
++                D3D12_FEATURE_D3D12_OPTIONS16,
++                (&raw mut o16).cast(),
++                size_of_val(&o16) as u32,
++            )
++        }
++        .unwrap();
++        assert!(o16.GPUUploadHeapSupported.as_bool());
++
++        let mut info = D3D12_FEATURE_DATA_FORMAT_INFO {
++            Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
++            PlaneCount: 0,
++        };
++        // SAFETY: struct matches D3D12_FEATURE_FORMAT_INFO.
++        unsafe {
++            check(
++                D3D12_FEATURE_FORMAT_INFO,
++                (&raw mut info).cast(),
++                size_of_val(&info) as u32,
++            )
++        }
++        .unwrap();
++        assert_eq!(info.PlaneCount, 2);
++    }
++
+     #[test]
+     fn both_architecture_queries_say_the_memory_is_unified() {
+         let mut a = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+diff --git a/crates/victory-d3d12/src/lib.rs b/crates/victory-d3d12/src/lib.rs
+index 5521765588395ce5cba1448d2a2b63291e6f6356..4128b9af67f61638251d41511da4394ab5d59a58 100644
+--- a/crates/victory-d3d12/src/lib.rs
++++ b/crates/victory-d3d12/src/lib.rs
+@@ -308,7 +308,7 @@ pub(crate) fn slot_of(ptr: usize) -> Option<(&'static Slots, usize)> {
+ /// Bytes of one descriptor: the converter's entry.
+ pub(crate) const ENTRY: usize = size_of::<victory_metal::DescriptorEntry>();
+ 
+-#[implement(ID3D12Device3)]
++#[implement(ID3D12Device10)]
+ pub struct Device {
+     pub(crate) gpu: &'static Gpu,
+ }
+@@ -322,8 +322,8 @@ impl Drop for Device {
+ impl Device_Impl {
+     /// This device as the interface the objects it makes keep.
+     pub(crate) fn device2(&self) -> ID3D12Device2 {
+-        let d: ID3D12Device3 = self.to_object().to_interface();
+-        (*d).clone()
++        let d: ID3D12Device10 = self.to_object().to_interface();
++        d.cast().expect("Device implements ID3D12Device2")
+     }
+ }
+ 
+@@ -490,7 +490,7 @@ pub(crate) struct Recorded {
+     pub has_geometry: bool,
+ }
+ 
+-#[implement(ID3D12GraphicsCommandList6)]
++#[implement(ID3D12GraphicsCommandList7)]
+ pub struct List {
+     pub(crate) device: ID3D12Device2,
+     pub(crate) kind: D3D12_COMMAND_LIST_TYPE,
+@@ -674,7 +674,7 @@ pub unsafe extern "system" fn D3D12CreateDevice(
+         // Asked only whether a device can be made.
+         return S_FALSE;
+     }
+-    let device: ID3D12Device3 = Device { gpu }.into();
++    let device: ID3D12Device10 = Device { gpu }.into();
+     archive::device_made();
+     match hand_out(device, riid, out) {
+         Ok(()) => S_OK,
+diff --git a/crates/victory-d3d12/src/memheap.rs b/crates/victory-d3d12/src/memheap.rs
+index a89bf759cf988febb58fa9d5611dcbb279a5b5e5..7f459bf609902c19746014553468bfee7fb3c70f 100644
+--- a/crates/victory-d3d12/src/memheap.rs
++++ b/crates/victory-d3d12/src/memheap.rs
+@@ -121,16 +121,27 @@ pub(crate) fn create(
+     desc: &D3D12_HEAP_DESC,
+ ) -> windows_core::Result<ID3D12Heap> {
+     let props = desc.Properties;
+-    let cpu_visible = match props.Type {
+-        D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK => true,
+-        D3D12_HEAP_TYPE_CUSTOM => matches!(
+-            props.CPUPageProperty,
+-            D3D12_CPU_PAGE_PROPERTY_WRITE_BACK | D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+-        ),
++    let allow_buffers = (desc.Flags.0 & D3D12_HEAP_FLAG_DENY_BUFFERS.0) == 0;
++    let buffers_only = (desc.Flags.0 & D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0)
++        == D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0;
++    let supported_type = match props.Type {
++        D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK | D3D12_HEAP_TYPE_GPU_UPLOAD => {
++            allow_buffers
++        }
++        // On Apple Silicon UMA a shared MTLBuffer serves default GPU buffer
++        // heaps (e.g. larp-gpu `uav_buffer_in_heap` / `heaps.rs`) directly;
++        // leave texture-capable DEFAULT heaps to committed fallback.
++        D3D12_HEAP_TYPE_DEFAULT => buffers_only,
++        D3D12_HEAP_TYPE_CUSTOM => {
++            allow_buffers
++                && matches!(
++                    props.CPUPageProperty,
++                    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK | D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
++                )
++        }
+         _ => false,
+     };
+-    let allow_buffers = (desc.Flags.0 & D3D12_HEAP_FLAG_DENY_BUFFERS.0) == 0;
+-    if !cpu_visible || !allow_buffers || desc.SizeInBytes == 0 {
++    if !supported_type || desc.SizeInBytes == 0 {
+         return Err(E_NOTIMPL.into());
+     }
+     let len = (desc.SizeInBytes as usize).next_multiple_of(PAGE);
+diff --git a/crates/victory-d3d12/src/msvc.rs b/crates/victory-d3d12/src/msvc.rs
+index 61967e6c7351d8bf35f3c389da67c68cd1725c72..e12158e5f5aa03610a570a8e68b016b9ef61c8cf 100644
+--- a/crates/victory-d3d12/src/msvc.rs
++++ b/crates/victory-d3d12/src/msvc.rs
+@@ -71,6 +71,8 @@ returning!(
+     queue_desc,
+     memheap_desc,
+     device_allocation,
++    device_allocation1,
++    device_allocation2,
+     device_heap_properties,
+     device_luid,
+ );
+@@ -197,34 +199,43 @@ pub(crate) fn fit(object: *mut c_void, iid: &GUID) {
+             ID3D12Device1::IID,
+             ID3D12Device2::IID,
+             ID3D12Device3::IID,
++            ID3D12Device4::IID,
++            ID3D12Device5::IID,
++            ID3D12Device6::IID,
++            ID3D12Device7::IID,
++            ID3D12Device8::IID,
++            ID3D12Device9::IID,
++            ID3D12Device10::IID,
+         ]
+         .contains(iid)
+         {
+-            // The device implements `ID3D12Device3`: its table has that
++            // The device implements `ID3D12Device10`: its table has that
+             // many slots whichever of them it is handed out as.
+             install(
+                 object,
+                 &DEVICE,
+-                words(size_of::<ID3D12Device3_Vtbl>()),
++                words(size_of::<ID3D12Device10_Vtbl>()),
+                 &[
+                     (
+-                        slot!(
+-                            ID3D12Device3_Vtbl,
+-                            base__.base__.base__.GetResourceAllocationInfo
+-                        ),
++                        slot!(ID3D12Device_Vtbl, GetResourceAllocationInfo),
+                         &device_allocation::IT,
+                     ),
+                     (
+-                        slot!(
+-                            ID3D12Device3_Vtbl,
+-                            base__.base__.base__.GetCustomHeapProperties
+-                        ),
++                        slot!(ID3D12Device_Vtbl, GetCustomHeapProperties),
+                         &device_heap_properties::IT,
+                     ),
+                     (
+-                        slot!(ID3D12Device3_Vtbl, base__.base__.base__.GetAdapterLuid),
++                        slot!(ID3D12Device_Vtbl, GetAdapterLuid),
+                         &device_luid::IT,
+                     ),
++                    (
++                        slot!(ID3D12Device4_Vtbl, GetResourceAllocationInfo1),
++                        &device_allocation1::IT,
++                    ),
++                    (
++                        slot!(ID3D12Device8_Vtbl, GetResourceAllocationInfo2),
++                        &device_allocation2::IT,
++                    ),
+                 ],
+             );
+         }
+diff --git a/crates/victory-d3d12/src/resource.rs b/crates/victory-d3d12/src/resource.rs
+index 466dbb359d507d412e8b8deb152e453275cb8228..27f315b6d0008a15b4699860a54dac6d5fe83248 100644
+--- a/crates/victory-d3d12/src/resource.rs
++++ b/crates/victory-d3d12/src/resource.rs
+@@ -153,21 +153,63 @@ pub(crate) fn allocation(gpu: &Gpu, desc: &D3D12_RESOURCE_DESC) -> Option<(u64,
+     Some((size.next_multiple_of(align), align))
+ }
+ 
++/// Strips `D3D12_RESOURCE_DESC1`'s sampler-feedback mip region down to
++/// `D3D12_RESOURCE_DESC`.
++pub(crate) fn desc_from_desc1(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
++    D3D12_RESOURCE_DESC {
++        Dimension: d.Dimension,
++        Alignment: d.Alignment,
++        Width: d.Width,
++        Height: d.Height,
++        DepthOrArraySize: d.DepthOrArraySize,
++        MipLevels: d.MipLevels,
++        Format: d.Format,
++        SampleDesc: d.SampleDesc,
++        Layout: d.Layout,
++        Flags: d.Flags,
++    }
++}
++
+ /// `GetResourceAllocationInfo` of `descs`, one after another in a heap.
+ pub(crate) fn allocation_info(
+     gpu: &Gpu,
+     descs: &[D3D12_RESOURCE_DESC],
++) -> D3D12_RESOURCE_ALLOCATION_INFO {
++    // SAFETY: null out-pointer means per-resource info is not requested.
++    unsafe { allocation_info1(gpu, descs, std::ptr::null_mut()) }
++}
++
++/// `GetResourceAllocationInfo1` / `GetResourceAllocationInfo2` of `descs`,
++/// optionally filling each entry of `out` (`descs.len()` elements).
++///
++/// # Safety
++/// If `out` is non-null, it must be valid for writing `descs.len()` elements.
++pub(crate) unsafe fn allocation_info1(
++    gpu: &Gpu,
++    descs: &[D3D12_RESOURCE_DESC],
++    out: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+ ) -> D3D12_RESOURCE_ALLOCATION_INFO {
+     let mut end = 0u64;
+     let mut alignment = 0u64;
+-    for d in descs {
++    for (i, d) in descs.iter().enumerate() {
+         let Some((size, align)) = allocation(gpu, d) else {
+             return D3D12_RESOURCE_ALLOCATION_INFO {
+                 SizeInBytes: u64::MAX,
+                 Alignment: d3d12_alignment(d),
+             };
+         };
+-        end = end.next_multiple_of(align) + size;
++        let offset = end.next_multiple_of(align);
++        if !out.is_null() {
++            // SAFETY: caller guarantees `out` has `descs.len()` slots.
++            unsafe {
++                out.add(i).write(D3D12_RESOURCE_ALLOCATION_INFO1 {
++                    Offset: offset,
++                    Alignment: align,
++                    SizeInBytes: size,
++                });
++            }
++        }
++        end = offset + size;
+         alignment = alignment.max(align);
+     }
+     D3D12_RESOURCE_ALLOCATION_INFO {
+diff --git a/crates/victory-d3d12/src/stubs.rs b/crates/victory-d3d12/src/stubs.rs
+index 09cb2d9fbac6aab623302ef399554a7a47dc9e15..b9a1c8aacd71f77d66fa77ce855bb52e733aab79 100644
+--- a/crates/victory-d3d12/src/stubs.rs
++++ b/crates/victory-d3d12/src/stubs.rs
+@@ -123,7 +123,7 @@ impl ID3D12Device_Impl for Device_Impl {
+         if let Some(p) = pinitialstate.as_ref() {
+             list.push(Cmd::Pipeline(p.clone()));
+         }
+-        let l: ID3D12GraphicsCommandList6 = list.into();
++        let l: ID3D12GraphicsCommandList7 = list.into();
+         hand_out(l, riid, ppcommandlist)
+     }
+     fn CheckFeatureSupport(
+@@ -462,8 +462,22 @@ impl ID3D12Device_Impl for Device_Impl {
+         nodemask: u32,
+         heaptype: D3D12_HEAP_TYPE,
+     ) -> D3D12_HEAP_PROPERTIES {
+-        stub("ID3D12Device::GetCustomHeapProperties");
+-        Default::default()
++        let _ = nodemask;
++        let cpu = match heaptype {
++            D3D12_HEAP_TYPE_DEFAULT => D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
++            D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_GPU_UPLOAD => {
++                D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
++            }
++            D3D12_HEAP_TYPE_READBACK => D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
++            _ => D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
++        };
++        D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_CUSTOM,
++            CPUPageProperty: cpu,
++            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
++            CreationNodeMask: 1,
++            VisibleNodeMask: 1,
++        }
+     }
+     fn CreateCommittedResource(
+         &self,
+@@ -777,6 +791,414 @@ impl ID3D12Device2_Impl for Device_Impl {
+     }
+ }
+ 
++impl ID3D12Device4_Impl for Device_Impl {
++    fn CreateCommandList1(
++        &self,
++        nodemask: u32,
++        r#type: D3D12_COMMAND_LIST_TYPE,
++        flags: D3D12_COMMAND_LIST_FLAGS,
++        riid: *const windows_core::GUID,
++        ppcommandlist: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        let _ = (nodemask, flags);
++        let list = List {
++            device: self.device2(),
++            kind: r#type,
++            cmds: Mutex::new(std::sync::Arc::new(Recorded::default())),
++        };
++        let l: ID3D12GraphicsCommandList7 = list.into();
++        hand_out(l, riid, ppcommandlist)
++    }
++    fn CreateProtectedResourceSession(
++        &self,
++        pdesc: *const D3D12_PROTECTED_RESOURCE_SESSION_DESC,
++        riid: *const windows_core::GUID,
++        ppsession: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device4::CreateProtectedResourceSession");
++        Err(E_NOTIMPL.into())
++    }
++    fn CreateCommittedResource1(
++        &self,
++        pheapproperties: *const D3D12_HEAP_PROPERTIES,
++        heapflags: D3D12_HEAP_FLAGS,
++        pdesc: *const D3D12_RESOURCE_DESC,
++        initialresourcestate: D3D12_RESOURCE_STATES,
++        poptimizedclearvalue: *const D3D12_CLEAR_VALUE,
++        pprotectedsession: windows_core::Ref<ID3D12ProtectedResourceSession>,
++        riidresource: *const windows_core::GUID,
++        ppvresource: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        let _ = pprotectedsession;
++        self.CreateCommittedResource(
++            pheapproperties,
++            heapflags,
++            pdesc,
++            initialresourcestate,
++            poptimizedclearvalue,
++            riidresource,
++            ppvresource,
++        )
++    }
++    fn CreateHeap1(
++        &self,
++        pdesc: *const D3D12_HEAP_DESC,
++        pprotectedsession: windows_core::Ref<ID3D12ProtectedResourceSession>,
++        riid: *const windows_core::GUID,
++        ppvheap: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        let _ = pprotectedsession;
++        self.CreateHeap(pdesc, riid, ppvheap)
++    }
++    fn CreateReservedResource1(
++        &self,
++        pdesc: *const D3D12_RESOURCE_DESC,
++        initialstate: D3D12_RESOURCE_STATES,
++        poptimizedclearvalue: *const D3D12_CLEAR_VALUE,
++        pprotectedsession: windows_core::Ref<ID3D12ProtectedResourceSession>,
++        riid: *const windows_core::GUID,
++        ppvresource: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        let _ = pprotectedsession;
++        self.CreateReservedResource(pdesc, initialstate, poptimizedclearvalue, riid, ppvresource)
++    }
++    fn GetResourceAllocationInfo1(
++        &self,
++        visiblemask: u32,
++        numresourcedescs: u32,
++        presourcedescs: *const D3D12_RESOURCE_DESC,
++        presourceallocationinfo1: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
++    ) -> D3D12_RESOURCE_ALLOCATION_INFO {
++        let _ = visiblemask;
++        let descs = if presourcedescs.is_null() || numresourcedescs == 0 {
++            &[][..]
++        } else {
++            // SAFETY: by the caller, `numresourcedescs` descriptions.
++            unsafe { std::slice::from_raw_parts(presourcedescs, numresourcedescs as usize) }
++        };
++        // SAFETY: by the caller, `presourceallocationinfo1` is null or has `descs.len()` entries.
++        unsafe { resource::allocation_info1(self.gpu, descs, presourceallocationinfo1) }
++    }
++}
++
++impl ID3D12Device5_Impl for Device_Impl {
++    fn CreateLifetimeTracker(
++        &self,
++        powner: windows_core::Ref<ID3D12LifetimeOwner>,
++        riid: *const windows_core::GUID,
++        ppvtracker: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device5::CreateLifetimeTracker");
++        Err(E_NOTIMPL.into())
++    }
++    fn RemoveDevice(&self) {
++        stub("ID3D12Device5::RemoveDevice");
++    }
++    fn EnumerateMetaCommands(
++        &self,
++        pnummetacommands: *mut u32,
++        pdescs: *mut D3D12_META_COMMAND_DESC,
++    ) -> windows_core::Result<()> {
++        if !pnummetacommands.is_null() {
++            // SAFETY: by the caller.
++            unsafe { pnummetacommands.write(0) };
++        }
++        Ok(())
++    }
++    fn EnumerateMetaCommandParameters(
++        &self,
++        commandid: *const windows_core::GUID,
++        stage: D3D12_META_COMMAND_PARAMETER_STAGE,
++        ptotalstructuresizeinbytes: *mut u32,
++        pparametercount: *mut u32,
++        pparameterdescs: *mut D3D12_META_COMMAND_PARAMETER_DESC,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device5::EnumerateMetaCommandParameters");
++        Err(E_NOTIMPL.into())
++    }
++    fn CreateMetaCommand(
++        &self,
++        commandid: *const windows_core::GUID,
++        nodemask: u32,
++        pcreationparametersdata: *const core::ffi::c_void,
++        creationparametersdatasizeinbytes: usize,
++        riid: *const windows_core::GUID,
++        ppmetacommand: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device5::CreateMetaCommand");
++        Err(E_NOTIMPL.into())
++    }
++    fn CreateStateObject(
++        &self,
++        pdesc: *const D3D12_STATE_OBJECT_DESC,
++        riid: *const windows_core::GUID,
++        ppstateobject: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device5::CreateStateObject");
++        Err(E_NOTIMPL.into())
++    }
++    fn GetRaytracingAccelerationStructurePrebuildInfo(
++        &self,
++        pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
++        pinfo: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
++    ) {
++        stub("ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo");
++        if !pinfo.is_null() {
++            // SAFETY: by the caller.
++            unsafe { pinfo.write(Default::default()) };
++        }
++    }
++    fn CheckDriverMatchingIdentifier(
++        &self,
++        serializeddatatype: D3D12_SERIALIZED_DATA_TYPE,
++        pidentifiertocheck: *const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER,
++    ) -> D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS {
++        stub("ID3D12Device5::CheckDriverMatchingIdentifier");
++        D3D12_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE
++    }
++}
++
++impl ID3D12Device6_Impl for Device_Impl {
++    fn SetBackgroundProcessingMode(
++        &self,
++        mode: D3D12_BACKGROUND_PROCESSING_MODE,
++        measurementsaction: D3D12_MEASUREMENTS_ACTION,
++        heventtosignaluponcompletion: windows::Win32::Foundation::HANDLE,
++        pbfurthermeasurementsdesired: *mut windows_core::BOOL,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device6::SetBackgroundProcessingMode");
++        Err(E_NOTIMPL.into())
++    }
++}
++
++impl ID3D12Device7_Impl for Device_Impl {
++    fn AddToStateObject(
++        &self,
++        paddition: *const D3D12_STATE_OBJECT_DESC,
++        pstateobjecttogrowfrom: windows_core::Ref<ID3D12StateObject>,
++        riid: *const windows_core::GUID,
++        ppnewstateobject: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device7::AddToStateObject");
++        Err(E_NOTIMPL.into())
++    }
++    fn CreateProtectedResourceSession1(
++        &self,
++        pdesc: *const D3D12_PROTECTED_RESOURCE_SESSION_DESC1,
++        riid: *const windows_core::GUID,
++        ppsession: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device7::CreateProtectedResourceSession1");
++        Err(E_NOTIMPL.into())
++    }
++}
++
++impl ID3D12Device8_Impl for Device_Impl {
++    fn GetResourceAllocationInfo2(
++        &self,
++        visiblemask: u32,
++        numresourcedescs: u32,
++        presourcedescs: *const D3D12_RESOURCE_DESC1,
++        presourceallocationinfo1: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
++    ) -> D3D12_RESOURCE_ALLOCATION_INFO {
++        let _ = visiblemask;
++        let descs: Vec<D3D12_RESOURCE_DESC> = if presourcedescs.is_null() || numresourcedescs == 0 {
++            Vec::new()
++        } else {
++            // SAFETY: by the caller, `numresourcedescs` descriptions.
++            unsafe { std::slice::from_raw_parts(presourcedescs, numresourcedescs as usize) }
++                .iter()
++                .map(resource::desc_from_desc1)
++                .collect()
++        };
++        // SAFETY: by the caller, `presourceallocationinfo1` is null or has `descs.len()` entries.
++        unsafe { resource::allocation_info1(self.gpu, &descs, presourceallocationinfo1) }
++    }
++    fn CreateCommittedResource2(
++        &self,
++        pheapproperties: *const D3D12_HEAP_PROPERTIES,
++        heapflags: D3D12_HEAP_FLAGS,
++        pdesc: *const D3D12_RESOURCE_DESC1,
++        initialresourcestate: D3D12_RESOURCE_STATES,
++        poptimizedclearvalue: *const D3D12_CLEAR_VALUE,
++        pprotectedsession: windows_core::Ref<ID3D12ProtectedResourceSession>,
++        riidresource: *const windows_core::GUID,
++        ppvresource: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        let _ = (pheapproperties, initialresourcestate, poptimizedclearvalue, pprotectedsession);
++        // SAFETY: by the caller.
++        let desc1 = unsafe { pdesc.as_ref() }.ok_or(windows_core::Error::from(E_INVALIDARG))?;
++        let desc = resource::desc_from_desc1(desc1);
++        let r = resource::committed(self.gpu, &desc, heapflags, self.device2())?;
++        let r: ID3D12Resource = r.into();
++        hand_out(r, riidresource, ppvresource)
++    }
++    fn CreatePlacedResource1(
++        &self,
++        pheap: windows_core::Ref<ID3D12Heap>,
++        heapoffset: u64,
++        pdesc: *const D3D12_RESOURCE_DESC1,
++        initialstate: D3D12_RESOURCE_STATES,
++        poptimizedclearvalue: *const D3D12_CLEAR_VALUE,
++        riid: *const windows_core::GUID,
++        ppvresource: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        // SAFETY: by the caller.
++        let desc1 = unsafe { pdesc.as_ref() }.ok_or(windows_core::Error::from(E_INVALIDARG))?;
++        let desc = resource::desc_from_desc1(desc1);
++        self.CreatePlacedResource(
++            pheap,
++            heapoffset,
++            &desc,
++            initialstate,
++            poptimizedclearvalue,
++            riid,
++            ppvresource,
++        )
++    }
++    fn CreateSamplerFeedbackUnorderedAccessView(
++        &self,
++        ptargetedresource: windows_core::Ref<ID3D12Resource>,
++        pfeedbackresource: windows_core::Ref<ID3D12Resource>,
++        destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
++    ) {
++        stub("ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView");
++    }
++    fn GetCopyableFootprints1(
++        &self,
++        presourcedesc: *const D3D12_RESOURCE_DESC1,
++        firstsubresource: u32,
++        numsubresources: u32,
++        baseoffset: u64,
++        playouts: *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
++        pnumrows: *mut u32,
++        prowsizeinbytes: *mut u64,
++        ptotalbytes: *mut u64,
++    ) {
++        // SAFETY: by the caller.
++        if let Some(d1) = unsafe { presourcedesc.as_ref() } {
++            let d = resource::desc_from_desc1(d1);
++            textures::footprints(
++                &d,
++                firstsubresource,
++                numsubresources,
++                baseoffset,
++                playouts,
++                pnumrows,
++                prowsizeinbytes,
++                ptotalbytes,
++            );
++        }
++    }
++}
++
++impl ID3D12Device9_Impl for Device_Impl {
++    fn CreateShaderCacheSession(
++        &self,
++        pdesc: *const D3D12_SHADER_CACHE_SESSION_DESC,
++        riid: *const windows_core::GUID,
++        ppvsession: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device9::CreateShaderCacheSession");
++        Err(E_NOTIMPL.into())
++    }
++    fn ShaderCacheControl(
++        &self,
++        kinds: D3D12_SHADER_CACHE_KIND_FLAGS,
++        control: D3D12_SHADER_CACHE_CONTROL_FLAGS,
++    ) -> windows_core::Result<()> {
++        stub("ID3D12Device9::ShaderCacheControl");
++        Err(E_NOTIMPL.into())
++    }
++    fn CreateCommandQueue1(
++        &self,
++        pdesc: *const D3D12_COMMAND_QUEUE_DESC,
++        creatorid: *const windows_core::GUID,
++        riid: *const windows_core::GUID,
++        ppcommandqueue: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        let _ = creatorid;
++        self.CreateCommandQueue(pdesc, riid, ppcommandqueue)
++    }
++}
++
++impl ID3D12Device10_Impl for Device_Impl {
++    fn CreateCommittedResource3(
++        &self,
++        pheapproperties: *const D3D12_HEAP_PROPERTIES,
++        heapflags: D3D12_HEAP_FLAGS,
++        pdesc: *const D3D12_RESOURCE_DESC1,
++        initiallayout: D3D12_BARRIER_LAYOUT,
++        poptimizedclearvalue: *const D3D12_CLEAR_VALUE,
++        pprotectedsession: windows_core::Ref<ID3D12ProtectedResourceSession>,
++        numcastableformats: u32,
++        pcastableformats: *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
++        riidresource: *const windows_core::GUID,
++        ppvresource: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        let _ = (
++            pheapproperties,
++            initiallayout,
++            poptimizedclearvalue,
++            pprotectedsession,
++            numcastableformats,
++            pcastableformats,
++        );
++        // SAFETY: by the caller.
++        let desc1 = unsafe { pdesc.as_ref() }.ok_or(windows_core::Error::from(E_INVALIDARG))?;
++        let desc = resource::desc_from_desc1(desc1);
++        let r = resource::committed(self.gpu, &desc, heapflags, self.device2())?;
++        let r: ID3D12Resource = r.into();
++        hand_out(r, riidresource, ppvresource)
++    }
++    fn CreatePlacedResource2(
++        &self,
++        pheap: windows_core::Ref<ID3D12Heap>,
++        heapoffset: u64,
++        pdesc: *const D3D12_RESOURCE_DESC1,
++        initiallayout: D3D12_BARRIER_LAYOUT,
++        poptimizedclearvalue: *const D3D12_CLEAR_VALUE,
++        numcastableformats: u32,
++        pcastableformats: *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
++        riid: *const windows_core::GUID,
++        ppvresource: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        let _ = (initiallayout, numcastableformats, pcastableformats);
++        // SAFETY: by the caller.
++        let desc1 = unsafe { pdesc.as_ref() }.ok_or(windows_core::Error::from(E_INVALIDARG))?;
++        let desc = resource::desc_from_desc1(desc1);
++        self.CreatePlacedResource(
++            pheap,
++            heapoffset,
++            &desc,
++            D3D12_RESOURCE_STATE_COMMON,
++            poptimizedclearvalue,
++            riid,
++            ppvresource,
++        )
++    }
++    fn CreateReservedResource2(
++        &self,
++        pdesc: *const D3D12_RESOURCE_DESC,
++        initiallayout: D3D12_BARRIER_LAYOUT,
++        poptimizedclearvalue: *const D3D12_CLEAR_VALUE,
++        pprotectedsession: windows_core::Ref<ID3D12ProtectedResourceSession>,
++        numcastableformats: u32,
++        pcastableformats: *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
++        riid: *const windows_core::GUID,
++        ppvresource: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        let _ = (initiallayout, pprotectedsession, numcastableformats, pcastableformats);
++        self.CreateReservedResource(
++            pdesc,
++            D3D12_RESOURCE_STATE_COMMON,
++            poptimizedclearvalue,
++            riid,
++            ppvresource,
++        )
++    }
++}
++
+ impl ID3D12Object_Impl for Queue_Impl {
+     fn GetPrivateData(
+         &self,
+@@ -1818,6 +2240,59 @@ impl ID3D12GraphicsCommandList6_Impl for List_Impl {
+     }
+ }
+ 
++impl ID3D12GraphicsCommandList7_Impl for List_Impl {
++    fn Barrier(&self, numbarriergroups: u32, pbarriergroups: *const D3D12_BARRIER_GROUP) {
++        if numbarriergroups == 0 || pbarriergroups.is_null() {
++            return;
++        }
++        // SAFETY: caller passes `numbarriergroups` valid `D3D12_BARRIER_GROUP` structs.
++        let groups = unsafe { std::slice::from_raw_parts(pbarriergroups, numbarriergroups as usize) };
++        let mut any = false;
++        let mut aliasing = false;
++        for g in groups {
++            let n = g.NumBarriers as usize;
++            if n == 0 {
++                continue;
++            }
++            match g.Type {
++                D3D12_BARRIER_TYPE_GLOBAL => {
++                    // SAFETY: union variant matches `D3D12_BARRIER_TYPE_GLOBAL`.
++                    let ptr = unsafe { g.Anonymous.pGlobalBarriers };
++                    if !ptr.is_null() {
++                        any = true;
++                    }
++                }
++                D3D12_BARRIER_TYPE_BUFFER => {
++                    // SAFETY: union variant matches `D3D12_BARRIER_TYPE_BUFFER`.
++                    let ptr = unsafe { g.Anonymous.pBufferBarriers };
++                    if !ptr.is_null() {
++                        any = true;
++                    }
++                }
++                D3D12_BARRIER_TYPE_TEXTURE => {
++                    // SAFETY: union variant matches `D3D12_BARRIER_TYPE_TEXTURE`.
++                    let ptr = unsafe { g.Anonymous.pTextureBarriers };
++                    if !ptr.is_null() {
++                        // SAFETY: caller passes `n` texture barriers.
++                        let texs = unsafe { std::slice::from_raw_parts(ptr, n) };
++                        any = true;
++                        if texs.iter().any(|b| {
++                            (b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0) != 0
++                                || b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED
++                        }) {
++                            aliasing = true;
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++        if any {
++            self.push(Cmd::Barrier { aliasing });
++        }
++    }
++}
++
+ impl ID3D12Object_Impl for Fence_Impl {
+     fn GetPrivateData(
+         &self,
+diff --git a/crates/victory-d3d12/src/tiles/heap_tests.rs b/crates/victory-d3d12/src/tiles/heap_tests.rs
+index f664f40f204c038db036fc2ae57024e6c52bf9d5..b2354028cd9575a182856d8ce5be9eba4717cb27 100644
+--- a/crates/victory-d3d12/src/tiles/heap_tests.rs
++++ b/crates/victory-d3d12/src/tiles/heap_tests.rs
+@@ -39,7 +39,7 @@ fn device(test: &str, tiles: bool) -> Option<ID3D12Device> {
+         skip(test, "no Metal device: winemetal not installed");
+         return None;
+     };
+-    let d: ID3D12Device3 = Device { gpu }.into();
++    let d: ID3D12Device10 = Device { gpu }.into();
+     Some(d.cast().expect("a device"))
+ }
+ 
+diff --git a/crates/victory-d3d12/tests/enhanced_barriers.rs b/crates/victory-d3d12/tests/enhanced_barriers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f51224fc0cf8d4cd27102c9a56d8dab65f9647d2
+--- /dev/null
++++ b/crates/victory-d3d12/tests/enhanced_barriers.rs
+@@ -0,0 +1,186 @@
++//! Integration tests for D3D12 Enhanced Barriers (`ID3D12Device10`,
++//! `ID3D12GraphicsCommandList7`), `CreateCommandList1`, `CreateCommittedResource3`,
++//! `CreatePlacedResource2`, and UMA DEFAULT buffer heaps used by `larp-gpu`.
++
++#![cfg(windows)]
++
++use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::core::Interface;
++
++fn device() -> Option<ID3D12Device> {
++    let mut out = std::ptr::null_mut();
++    // SAFETY: our own D3D12CreateDevice with a valid out-pointer.
++    let hr = unsafe {
++        victory_d3d12::D3D12CreateDevice(
++            std::ptr::null_mut(),
++            D3D_FEATURE_LEVEL_12_0,
++            &ID3D12Device::IID,
++            &mut out,
++        )
++    };
++    // SAFETY: on success `out` is an ID3D12Device we own.
++    (hr.is_ok() && !out.is_null()).then(|| unsafe { ID3D12Device::from_raw(out) })
++}
++
++#[test]
++fn device10_commandlist7_and_enhanced_barriers_work() {
++    let Some(device) = device() else {
++        eprintln!("no Metal device (winemetal not installed): skipped");
++        return;
++    };
++    // SAFETY: plain D3D12 queries and object creation.
++    unsafe {
++        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
++        device
++            .CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS12,
++                (&raw mut o12).cast(),
++                size_of_val(&o12) as u32,
++            )
++            .unwrap();
++        assert!(o12.EnhancedBarriersSupported.as_bool());
++        assert!(o12.RelaxedFormatCastingSupported.as_bool());
++
++        let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
++        device
++            .CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS16,
++                (&raw mut o16).cast(),
++                size_of_val(&o16) as u32,
++            )
++            .unwrap();
++        assert!(o16.GPUUploadHeapSupported.as_bool());
++
++        let device4: ID3D12Device4 = device.cast().unwrap();
++        let device10: ID3D12Device10 = device.cast().unwrap();
++
++        let allocator: ID3D12CommandAllocator = device
++            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
++            .unwrap();
++        let list: ID3D12GraphicsCommandList = device4
++            .CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE)
++            .unwrap();
++        list.Reset(&allocator, None).unwrap();
++        let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
++
++        // CreateCommittedResource3 for a texture with initial layout + castable formats.
++        let tex_desc = D3D12_RESOURCE_DESC1 {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 64,
++            Height: 64,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++            ..Default::default()
++        };
++        let castable = [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB];
++        let mut tex: Option<ID3D12Resource> = None;
++        device10
++            .CreateCommittedResource3(
++                &D3D12_HEAP_PROPERTIES {
++                    Type: D3D12_HEAP_TYPE_DEFAULT,
++                    ..Default::default()
++                },
++                D3D12_HEAP_FLAG_NONE,
++                &tex_desc,
++                D3D12_BARRIER_LAYOUT_COMMON,
++                None,
++                None::<&ID3D12ProtectedResourceSession>,
++                Some(&castable),
++                &mut tex,
++            )
++            .unwrap();
++        let tex = tex.unwrap();
++
++        // CreateHeap (DEFAULT, ALLOW_ONLY_BUFFERS) + CreatePlacedResource2.
++        let mut heap: Option<ID3D12Heap> = None;
++        device
++            .CreateHeap(
++                &D3D12_HEAP_DESC {
++                    SizeInBytes: 128 << 10,
++                    Properties: D3D12_HEAP_PROPERTIES {
++                        Type: D3D12_HEAP_TYPE_DEFAULT,
++                        ..Default::default()
++                    },
++                    Alignment: 0,
++                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
++                },
++                &mut heap,
++            )
++            .unwrap();
++        let heap = heap.unwrap();
++        let buf_desc = D3D12_RESOURCE_DESC1 {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: 64 << 10,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++            ..Default::default()
++        };
++        let mut placed: Option<ID3D12Resource> = None;
++        device10
++            .CreatePlacedResource2(
++                &heap,
++                64 << 10,
++                &buf_desc,
++                D3D12_BARRIER_LAYOUT_UNDEFINED,
++                None,
++                None,
++                &mut placed,
++            )
++            .unwrap();
++        let placed = placed.unwrap();
++        assert_ne!(placed.GetGPUVirtualAddress(), 0);
++
++        // Record global + texture enhanced barriers.
++        let global = D3D12_GLOBAL_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_ALL,
++            SyncAfter: D3D12_BARRIER_SYNC_ALL,
++            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
++            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
++        };
++        let tex_barrier = D3D12_TEXTURE_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_ALL,
++            SyncAfter: D3D12_BARRIER_SYNC_ALL,
++            AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
++            AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
++            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
++            LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
++            pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
++            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE::default(),
++            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
++        };
++        let groups = [
++            D3D12_BARRIER_GROUP {
++                Type: D3D12_BARRIER_TYPE_GLOBAL,
++                NumBarriers: 1,
++                Anonymous: D3D12_BARRIER_GROUP_0 {
++                    pGlobalBarriers: &global,
++                },
++            },
++            D3D12_BARRIER_GROUP {
++                Type: D3D12_BARRIER_TYPE_TEXTURE,
++                NumBarriers: 1,
++                Anonymous: D3D12_BARRIER_GROUP_0 {
++                    pTextureBarriers: &tex_barrier,
++                },
++            },
++        ];
++        list7.Barrier(&groups);
++        list.Close().unwrap();
++        std::mem::ManuallyDrop::into_inner(tex_barrier.pResource);
++    }
++}

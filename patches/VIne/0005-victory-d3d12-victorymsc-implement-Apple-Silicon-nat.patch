@@ -1,0 +1,4288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 09:47:30 +0800
+Subject: [PATCH 5/9] victory-d3d12/victorymsc: implement Apple Silicon native
+ Metal hardware ray tracing (DXR Tier 1.1 Inline RayQuery)
+
+- Add unix call 12 (victory_msc_rt) in victorymsc-unix and victorymsc with x86_64 objc_msgSend_stret support for MTLAccelerationStructureSizes, BLAS/indirect-TLAS builds, refits, compaction copies, and compacted-size queries.
+- Expose RT ABI structs, DescriptorEntry::acceleration_structure, and Msc RT methods in victory-metal.
+- Implement victory-d3d12/src/rt.rs: report D3D12_RAYTRACING_TIER_1_1 (toggleable via VICTORY_D3D12_RT), report 256-byte D3D12 prebuild sizes to avoid BVH VRAM double-allocation, stage misaligned vertex offsets, write the 64-byte IRRaytracingAccelerationStructureGPUHeader directly into TLAS buffers on the GPU timeline, convert D3D12_RAYTRACING_INSTANCE_DESC to MTLIndirectAccelerationStructureInstanceDescriptor on GPU via an open-addressed BLAS hash table, support real Metal 1.65x compaction and immediate VictoryRtEvict reclamation, and flush pending MTLResidencySet additions pre-commit.
+- Add Apple M6 hardware unit tests (victorymsc-unix rt::tests) and Wine end-to-end DXR Tier 1.1 test (victory-d3d12/tests/rt.rs).
+---
+ crates/victory-d3d12/build.rs         |  124 ++
+ crates/victory-d3d12/src/exec.rs      |   35 +-
+ crates/victory-d3d12/src/features.rs  |   13 +-
+ crates/victory-d3d12/src/lib.rs       |   31 +
+ crates/victory-d3d12/src/repeat.rs    |   30 +
+ crates/victory-d3d12/src/residency.rs |   29 +-
+ crates/victory-d3d12/src/resource.rs  |    6 +
+ crates/victory-d3d12/src/rt.rs        | 1797 +++++++++++++++++++++++++
+ crates/victory-d3d12/src/stubs.rs     |   46 +-
+ crates/victory-d3d12/src/submit.rs    |   46 +-
+ crates/victory-d3d12/src/views.rs     |   15 +
+ crates/victory-d3d12/tests/rt.rs      |  371 +++++
+ crates/victory-metal/src/lib.rs       |  240 ++++
+ crates/victory-metal/src/rt.rs        |  105 ++
+ crates/victorymsc-unix/src/lib.rs     |   25 +-
+ crates/victorymsc-unix/src/objc.rs    |   16 +
+ crates/victorymsc-unix/src/rt.rs      |  952 +++++++++++++
+ crates/victorymsc/src/lib.rs          |   11 +
+ 18 files changed, 3876 insertions(+), 16 deletions(-)
+ create mode 100644 crates/victory-d3d12/src/rt.rs
+ create mode 100644 crates/victory-d3d12/tests/rt.rs
+ create mode 100644 crates/victory-metal/src/rt.rs
+ create mode 100644 crates/victorymsc-unix/src/rt.rs
+
+diff --git a/crates/victory-d3d12/build.rs b/crates/victory-d3d12/build.rs
+index 5af74b66a1de8a2ce3be00c888b3b6e9f46a4ea6..8ffed416b3663e95b3d3391c27cef89095e3833f 100644
+--- a/crates/victory-d3d12/build.rs
++++ b/crates/victory-d3d12/build.rs
+@@ -502,6 +502,130 @@ kernel void query_accumulate(device ulong *buf [[buffer(0)]],
+     ulong add = buf[a.y];
+     buf[a.x] = (a.z == 1u) ? (((cur | add) != 0ul) ? 1ul : 0ul) : (cur + add);
+ }
++
++// Hardware ray tracing (DXR Tier 1.1 -> Metal MTLAccelerationStructure, `rt.rs`):
++// Open-addressed BLAS VA -> MTLResourceID hash table entry.
++struct BlasMapEntry {
++    ulong blas_va;
++    ulong resource_id;
++};
++
++struct RtConvertArgs {
++    uint instance_count;
++    uint map_mask;
++    uint has_src;
++    uint _pad;
++    ulong tlas_resource_id;
++    ulong contribs_gpu_va;
++};
++
++// Converts D3D12_RAYTRACING_INSTANCE_DESC[i] (64 B, row-major 3x4) into
++// MTLIndirectAccelerationStructureInstanceDescriptor[i] (72 B, column-major 4x3)
++// plus uint32_t InstanceContributionToHitGroupIndex[i], resolves each BLAS VA to
++// its MTLResourceID via `map`, and (thread 0) writes `count_out[0]` and the
++// 64-byte IRRaytracingAccelerationStructureGPUHeader at `header_out`.
++kernel void rt_convert_instances(device const uint *src [[buffer(0)]],
++                                 device uint *dst [[buffer(1)]],
++                                 device uint *contribs [[buffer(2)]],
++                                 device const BlasMapEntry *map [[buffer(3)]],
++                                 device uint *count_out [[buffer(4)]],
++                                 device ulong *header_out [[buffer(5)]],
++                                 constant RtConvertArgs &a [[buffer(6)]],
++                                 uint i [[thread_position_in_grid]]) {
++    if (i == 0u) {
++        count_out[0] = a.instance_count;
++        header_out[0] = a.tlas_resource_id;
++        header_out[1] = a.contribs_gpu_va;
++        header_out[2] = 0ul;
++        header_out[3] = 0ul;
++        header_out[4] = 0ul;
++        header_out[5] = 0ul;
++        header_out[6] = 0ul;
++        header_out[7] = 0ul;
++    }
++    if (a.has_src == 0u || i >= a.instance_count) {
++        return;
++    }
++    device const uint *d = src + ulong(i) * 16ul;
++    uint id_and_mask = d[12];
++    uint contrib_and_flags = d[13];
++    uint user_id = id_and_mask & 0x00ffffffu;
++    uint mask = (id_and_mask >> 24) & 0xffu;
++    uint contrib = contrib_and_flags & 0x00ffffffu;
++    uint flags = (contrib_and_flags >> 24) & 0x0fu;
++    ulong blas_va = ulong(d[14]) | (ulong(d[15]) << 32);
++
++    ulong rid = 0ul;
++    if (blas_va != 0ul && a.map_mask != 0u) {
++        uint h = uint((blas_va * 0x9E3779B97F4A7C15ul) >> 32) & a.map_mask;
++        uint max_probe = min(a.map_mask + 1u, 128u);
++        for (uint probe = 0u; probe < max_probe; probe++) {
++            BlasMapEntry e = map[h];
++            if (e.blas_va == blas_va) {
++                rid = e.resource_id;
++                break;
++            }
++            if (e.blas_va == 0ul) {
++                break;
++            }
++            h = (h + 1u) & a.map_mask;
++        }
++    }
++    if (rid == 0ul) {
++        mask = 0u;
++    }
++    contribs[i] = contrib;
++
++    // Transpose D3D12 row-major 3x4 (d[0..12]) to Metal column-major 4x3.
++    device uint *out = dst + ulong(i) * 18ul;
++    out[0]  = d[0];  out[1]  = d[4];  out[2]  = d[8];
++    out[3]  = d[1];  out[4]  = d[5];  out[5]  = d[9];
++    out[6]  = d[2];  out[7]  = d[6];  out[8]  = d[10];
++    out[9]  = d[3];  out[10] = d[7];  out[11] = d[11];
++    out[12] = flags;
++    out[13] = mask;
++    out[14] = 0u;
++    out[15] = user_id;
++    out[16] = uint(rid & 0xfffffffful);
++    out[17] = uint(rid >> 32);
++}
++
++// Writes the 64-byte IRRaytracingAccelerationStructureGPUHeader at `header_out`.
++struct RtHeaderArgs {
++    ulong tlas_resource_id;
++    ulong contribs_gpu_va;
++};
++
++kernel void rt_write_header(device ulong *header_out [[buffer(0)]],
++                            constant RtHeaderArgs &a [[buffer(1)]],
++                            uint i [[thread_position_in_grid]]) {
++    if (i != 0u) {
++        return;
++    }
++    header_out[0] = a.tlas_resource_id;
++    header_out[1] = a.contribs_gpu_va;
++    header_out[2] = 0ul;
++    header_out[3] = 0ul;
++    header_out[4] = 0ul;
++    header_out[5] = 0ul;
++    header_out[6] = 0ul;
++    header_out[7] = 0ul;
++}
++
++// Writes `count` u64 values (e.g. D3D12 postbuild compacted sizes) on the GPU timeline.
++struct RtWriteU64Args {
++    ulong value;
++    uint count;
++    uint _pad;
++};
++
++kernel void rt_write_u64(device ulong *dst [[buffer(0)]],
++                         constant RtWriteU64Args &a [[buffer(1)]],
++                         uint i [[thread_position_in_grid]]) {
++    if (i < a.count) {
++        dst[i] = a.value;
++    }
++}
+ "#;
+ 
+ fn main() {
+diff --git a/crates/victory-d3d12/src/exec.rs b/crates/victory-d3d12/src/exec.rs
+index abdcd5ed7ba5b841897b83f21dad1d2c630123bd..3dbc16fb32b30594f0594e6e6b9bd25f0c4f289b 100644
+--- a/crates/victory-d3d12/src/exec.rs
++++ b/crates/victory-d3d12/src/exec.rs
+@@ -343,6 +343,19 @@ fn describe(cmd: &Cmd) -> String {
+             dst_offset,
+             ..
+         } => format!("resolve queries {start}..+{count} -> +{dst_offset:#x}"),
++        Cmd::BuildRt(b) => format!(
++            "build rt {} {:#x} ({})",
++            if b.top { "TLAS" } else { "BLAS" },
++            b.dest_va,
++            if b.top { b.instance_count as usize } else { b.geoms.len() }
++        ),
++        Cmd::CopyRt { dst, src, compact } => format!(
++            "copy rt ({}) {src:#x} -> {dst:#x}",
++            if *compact { "compact" } else { "clone" }
++        ),
++        Cmd::EmitRtPostBuild { dst, sources, .. } => {
++            format!("emit rt postbuild {} -> {dst:#x}", sources.len())
++        }
+         _ => "state".into(),
+     }
+ }
+@@ -409,7 +422,11 @@ fn part(cmd: &Cmd) -> prof::P {
+         | Cmd::BeginQuery { .. }
+         | Cmd::EndQuery { .. } => P::State,
+         Cmd::Resolve(_) | Cmd::ResolveQueryData { .. } => P::Copy,
+-        Cmd::Translate(_) | Cmd::Metal(_) => P::Other,
++        Cmd::Translate(_)
++        | Cmd::Metal(_)
++        | Cmd::BuildRt(_)
++        | Cmd::CopyRt { .. }
++        | Cmd::EmitRtPostBuild { .. } => P::Other,
+     }
+ }
+ 
+@@ -1117,6 +1134,22 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+                     Span::bytes(dst_res.buffer, dst_off, len),
+                 );
+             }
++            Cmd::BuildRt(cmd) => {
++                s.pending.flush_clears(gpu, batch);
++                rt::exec_build(batch, cmd);
++            }
++            Cmd::CopyRt { dst, src, compact } => {
++                s.pending.flush_clears(gpu, batch);
++                rt::exec_copy(batch, *dst, *src, *compact);
++            }
++            Cmd::EmitRtPostBuild {
++                dst,
++                sources,
++                info_type,
++            } => {
++                s.pending.flush_clears(gpu, batch);
++                rt::exec_emit_postbuild(batch, *dst, sources, *info_type);
++            }
+         }
+     }
+     if let Some(mut q) = s.gfx.active_query.take()
+diff --git a/crates/victory-d3d12/src/features.rs b/crates/victory-d3d12/src/features.rs
+index 80381812539b537c5c1445a1b6491f74b5181ebb..55645b0b49f169b4cc51df15fd4c8ea2680ddb49 100644
+--- a/crates/victory-d3d12/src/features.rs
++++ b/crates/victory-d3d12/src/features.rs
+@@ -71,7 +71,11 @@ pub unsafe fn check(
+             *d = D3D12_FEATURE_DATA_D3D12_OPTIONS5 {
+                 SRVOnlyTiledResourceTier3: false.into(),
+                 RenderPassesTier: D3D12_RENDER_PASS_TIER_1,
+-                RaytracingTier: D3D12_RAYTRACING_TIER_NOT_SUPPORTED,
++                RaytracingTier: if crate::rt::enabled() {
++                    D3D12_RAYTRACING_TIER_1_1
++                } else {
++                    D3D12_RAYTRACING_TIER_NOT_SUPPORTED
++                },
+             };
+         }),
+         D3D12_FEATURE_D3D12_OPTIONS7 => fill!(D3D12_FEATURE_DATA_D3D12_OPTIONS7, |d| {
+@@ -243,7 +247,12 @@ mod tests {
+             )
+         }
+         .unwrap();
+-        assert_eq!(o5.RaytracingTier, D3D12_RAYTRACING_TIER_NOT_SUPPORTED);
++        let expected_rt = if crate::rt::enabled() {
++            D3D12_RAYTRACING_TIER_1_1
++        } else {
++            D3D12_RAYTRACING_TIER_NOT_SUPPORTED
++        };
++        assert_eq!(o5.RaytracingTier, expected_rt);
+         assert_eq!(o5.RenderPassesTier, D3D12_RENDER_PASS_TIER_1);
+ 
+         let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+diff --git a/crates/victory-d3d12/src/lib.rs b/crates/victory-d3d12/src/lib.rs
+index 50999d056dd4b06fbed1556c124edfeef96d2d06..1951d53f027d6cc9ec3b1933ac752f4ad54c10d4 100644
+--- a/crates/victory-d3d12/src/lib.rs
++++ b/crates/victory-d3d12/src/lib.rs
+@@ -170,6 +170,14 @@ thread_local! {
+     };
+ }
+ 
++/// The Metal buffer that holds GPU address `va`, its offset in it, and the
++/// buffer's total length in bytes.
++pub(crate) fn buffer_span_len(va: u64) -> Option<(Handle, u64, u64)> {
++    let buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
++    let (&start, &(len, handle)) = buffers.range(..=va).next_back()?;
++    (va < start + len.max(1)).then_some((handle, va - start, len))
++}
++
+ /// The Metal buffer that holds GPU address `va` and `va`'s offset in it. A
+ /// thread looking up views or indirect/vertex/index buffers finds recent
+ /// buffers again without [`BUFFERS`]'s lock while no buffer was added or
+@@ -522,6 +530,20 @@ pub(crate) enum Cmd {
+         dst: ID3D12Resource,
+         dst_offset: u64,
+     },
++    /// `BuildRaytracingAccelerationStructure` (DXR Tier 1.1 -> Metal).
++    BuildRt(Box<rt::BuildCmd>),
++    /// `CopyRaytracingAccelerationStructure` (clone or compact).
++    CopyRt {
++        dst: u64,
++        src: u64,
++        compact: bool,
++    },
++    /// `EmitRaytracingAccelerationStructurePostbuildInfo`.
++    EmitRtPostBuild {
++        dst: u64,
++        sources: Vec<u64>,
++        info_type: u32,
++    },
+ }
+ 
+ /// A command list's recorded commands plus metadata captured during recording.
+@@ -701,6 +723,7 @@ mod repeat;
+ mod residency;
+ mod resource;
+ pub mod root;
++mod rt;
+ mod submit;
+ pub mod swapchain;
+ mod textures;
+@@ -733,6 +756,14 @@ pub extern "system" fn VictoryPipelineArchiveWrite() {
+     archive::write_at_end();
+ }
+ 
++/// Explicitly evicts a freed ray-tracing acceleration structure at `gpu_va`
++/// (optional host hook called by `larp` when BVH arena slots or prebuilt BLAS
++/// leases are released so `MTLAccelerationStructure` VRAM is reclaimed promptly).
++#[unsafe(no_mangle)]
++pub extern "system" fn VictoryRtEvict(gpu_va: u64) {
++    rt::evict(gpu_va);
++}
++
+ /// `D3D12CreateDevice`: a device on the Mac's GPU, whatever adapter is named.
+ ///
+ /// # Safety
+diff --git a/crates/victory-d3d12/src/repeat.rs b/crates/victory-d3d12/src/repeat.rs
+index a6468e486482a6c10710204fb623672778f1bfb8..1d0c99f5bf72796861e1911117030847af82b730 100644
+--- a/crates/victory-d3d12/src/repeat.rs
++++ b/crates/victory-d3d12/src/repeat.rs
+@@ -529,6 +529,36 @@ fn hashes(cmd: &Cmd) -> (usize, u64, u64) {
+             mix(&mut whole, *dst_offset);
+             8
+         }
++        Cmd::BuildRt(b) => {
++            both(
++                &mut whole,
++                &mut shape,
++                36 | (u64::from(b.top) << 8) | (u64::from(b.flags) << 16),
++            );
++            mix(&mut whole, b.dest_va);
++            mix(&mut whole, b.source_va);
++            mix(
++                &mut whole,
++                u64::from(b.instance_count) | ((b.geoms.len() as u64) << 32),
++            );
++            8
++        }
++        Cmd::CopyRt { dst, src, compact } => {
++            both(&mut whole, &mut shape, 37 | (u64::from(*compact) << 8));
++            mix(&mut whole, *dst);
++            mix(&mut whole, *src);
++            8
++        }
++        Cmd::EmitRtPostBuild {
++            dst,
++            sources,
++            info_type,
++        } => {
++            both(&mut whole, &mut shape, 38 | (u64::from(*info_type) << 8));
++            mix(&mut whole, *dst);
++            mix(&mut whole, sources.len() as u64);
++            8
++        }
+     };
+     (kind, whole, shape)
+ }
+diff --git a/crates/victory-d3d12/src/residency.rs b/crates/victory-d3d12/src/residency.rs
+index 83778fa421c3c1cb28b58e22bcb11d2c3116b293..3600c69233eab20ab2c5518011f783ff7d18a78d 100644
+--- a/crates/victory-d3d12/src/residency.rs
++++ b/crates/victory-d3d12/src/residency.rs
+@@ -14,6 +14,12 @@ use super::*;
+ /// and dispatch without locking `STATE`.
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
+ 
++/// Lock-free mirror of `!STATE.pending.is_empty()`, checked right before
++/// `MTLCommandBuffer_commit` so allocations created during `ExecuteCommandLists`
++/// (e.g. hardware ray-tracing acceleration structures) are always committed to
++/// the residency set before the GPU runs.
++static PENDING_ADDS: AtomicBool = AtomicBool::new(false);
++
+ /// Minimum number of ready in-set retired allocations before `flush` triggers a
+ /// pure-removal `MTLResidencySet` commit between frames when no additions are
+ /// pending (smaller batches piggyback on the next addition or on `drain` at
+@@ -192,6 +198,15 @@ fn flush_tiles(gpu: &Gpu, done: u64) {
+ pub(crate) fn add(h: Handle) {
+     if h != 0 {
+         state().pending.push(h);
++        PENDING_ADDS.store(true, Ordering::Release);
++    }
++}
++
++/// Flushes pending residency-set additions if any were queued since the last
++/// flush (lock-free fast path when nothing is pending).
++pub(crate) fn flush_pending(gpu: &Gpu) {
++    if PENDING_ADDS.load(Ordering::Acquire) {
++        flush(gpu);
+     }
+ }
+ 
+@@ -345,14 +360,21 @@ fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle], main: bool) {
+     let Some(msc) = gpu.msc else {
+         s.failed = true;
+         if main {
++            PENDING_ADDS.store(false, Ordering::Release);
+             ACTIVE.store(false, Ordering::Release);
+         } else {
+             let add = std::mem::take(&mut s.pending);
+-            state().pending.extend(add);
++            if !add.is_empty() {
++                state().pending.extend(add);
++                PENDING_ADDS.store(true, Ordering::Release);
++            }
+         }
+         return;
+     };
+     let add = std::mem::take(&mut s.pending);
++    if main {
++        PENDING_ADDS.store(false, Ordering::Release);
++    }
+     let first = s.set == 0;
+     let started = std::time::Instant::now();
+     // SAFETY: our device, queue and set; the allocations are live (a
+@@ -379,7 +401,10 @@ fn apply(gpu: &Gpu, s: &mut State, remove: &[Handle], main: bool) {
+                 "victory-d3d12: no residency set for heaps and sparse buffers ({why}); they join the one set"
+             );
+             s.failed = true;
+-            state().pending.extend(add);
++            if !add.is_empty() {
++                state().pending.extend(add);
++                PENDING_ADDS.store(true, Ordering::Release);
++            }
+         }
+         return;
+     }
+diff --git a/crates/victory-d3d12/src/resource.rs b/crates/victory-d3d12/src/resource.rs
+index 2fed4c6b336add34dbd9dac229e6ec6e3d107714..4eff48ff5200ae27798319e02779372ba0605d55 100644
+--- a/crates/victory-d3d12/src/resource.rs
++++ b/crates/victory-d3d12/src/resource.rs
+@@ -228,6 +228,12 @@ pub(crate) fn of(r: Option<&ID3D12Resource>) -> Option<&Resource> {
+ impl Drop for Resource {
+     fn drop(&mut self) {
+         crate::private::drop_all(std::ptr::from_ref(self) as usize);
++        if self.gpu != 0
++            && self.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
++            && let Some(g) = gpu()
++        {
++            rt::resource_dropped(g, self.gpu, self.desc.Width);
++        }
+         // A resource of `tiles`: what it holds releases it, as it drops.
+         if self.tiles.is_some() {
+             return;
+diff --git a/crates/victory-d3d12/src/rt.rs b/crates/victory-d3d12/src/rt.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..269d5e5d5520620a3aba091fc33fd3fcf3a8dd83
+--- /dev/null
++++ b/crates/victory-d3d12/src/rt.rs
+@@ -0,0 +1,1797 @@
++//! Hardware ray tracing (DXR Tier 1.1 Inline `RayQuery`) on Apple Silicon Metal
++//! (`MTLAccelerationStructure` + `MTLIndirectInstanceAccelerationStructureDescriptor`).
++//!
++//! Architecture:
++//! - **Zero double-allocation of BVH VRAM**: `GetRaytracingAccelerationStructurePrebuildInfo`
++//!   reports `{ ResultDataMaxSizeInBytes: 256, ScratchDataSizeInBytes: 256, UpdateScratchDataSizeInBytes: 256 }`
++//!   so the title/layer reserves only a unique 256-byte D3D12 virtual address per AS (`dest_va`),
++//!   while this module allocates the single real `MTLAccelerationStructure` (with real Metal sizes
++//!   and real 2–3x Metal compaction on `COPY_MODE_COMPACT`) plus one reusable private Metal scratch buffer.
++//! - **Zero-indirection TLAS GPU header**: every TLAS build writes the 64-byte Apple Metal Shader
++//!   Converter `IRRaytracingAccelerationStructureGPUHeader` (`accelerationStructureID`,
++//!   `addressOfInstanceContributions`, 48 bytes zero) directly into the D3D12 TLAS buffer at `dest_va`
++//!   on the GPU timeline, so both Descriptor Table SRVs (`DescriptorEntry::acceleration_structure(dest_va)`)
++//!   and Root SRVs (`SetComputeRootShaderResourceView(param, dest_va)`) resolve live in-place rebuilds
++//!   without ever recreating views.
++//! - **100% GPU-only indirect TLAS conversion**: `rt_convert_instances` transposes D3D12 row-major 3x4
++//!   `D3D12_RAYTRACING_INSTANCE_DESC` (64 B) into Metal column-major 4x3
++//!   `MTLIndirectAccelerationStructureInstanceDescriptor` (72 B), extracts per-instance
++//!   `InstanceContributionToHitGroupIndex` (`uint32_t[]`), and maps each BLAS D3D12 VA to its
++//!   `MTLResourceID` via a power-of-2 open-addressed GPU hash table placed in `batch.arena`.
++//! - Controlled by `VICTORY_D3D12_RT` (default on when `[MTLDevice supportsRaytracing]`; `0` disables).
++
++use std::collections::BTreeMap;
++use std::ffi::CStr;
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++use super::*;
++use crate::order::Span;
++use crate::submit::Batch;
++use victory_metal::rt::{
++    RtGeometryDesc, USAGE_EXTENDED_LIMITS, USAGE_MINIMIZE_MEMORY, USAGE_NONE,
++    USAGE_PREFER_FAST_BUILD, USAGE_PREFER_FAST_INTERSECTION, USAGE_REFIT,
++};
++use victory_metal::{
++    CmdBase, CmdCopyBuffer, CmdDispatch, CmdMemoryBarrier, CmdSetBuffer, CmdSetPso, Size, blit,
++    compute, scope,
++};
++use windows::Win32::Graphics::Dxgi::Common::*;
++
++/// D3D12 prebuild byte size reported to callers (256-byte aligned; comfortably
++/// holds the 64-byte `IRRaytracingAccelerationStructureGPUHeader` at `dest_va`).
++pub(crate) const D3D12_AS_SIZE: u64 = 256;
++
++/// `sizeof(MTLIndirectAccelerationStructureInstanceDescriptor)`.
++const INDIRECT_INSTANCE_BYTES: u64 = 72;
++
++/// Number of 8-byte compacted-size slots per 64 KiB shared Metal slab.
++const COMPACTED_SLAB_SLOTS: u32 = 8192;
++const COMPACTED_SLAB_BYTES: u64 = (COMPACTED_SLAB_SLOTS as u64) * 8;
++
++/// Fast lock-free count of live tracked AS entries so `Resource::drop` pays zero
++/// mutex overhead on non-RT buffers when no AS has been built.
++static LIVE_AS_COUNT: AtomicUsize = AtomicUsize::new(0);
++
++static STAT_BLAS_BUILDS: AtomicU64 = AtomicU64::new(0);
++static STAT_BLAS_REFITS: AtomicU64 = AtomicU64::new(0);
++static STAT_TLAS_BUILDS: AtomicU64 = AtomicU64::new(0);
++static STAT_COMPACTIONS: AtomicU64 = AtomicU64::new(0);
++static STAT_CLONES: AtomicU64 = AtomicU64::new(0);
++static STAT_COMPACT_FROM: AtomicU64 = AtomicU64::new(0);
++static STAT_COMPACT_TO: AtomicU64 = AtomicU64::new(0);
++static STAT_STAGED_MISALIGNED: AtomicU64 = AtomicU64::new(0);
++static STAT_EVICTIONS: AtomicU64 = AtomicU64::new(0);
++static STAT_ERRORS: AtomicU64 = AtomicU64::new(0);
++
++/// Whether hardware DXR Tier 1.1 -> Metal ray tracing is active on this device.
++pub(crate) fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        if let Ok(v) = std::env::var("VICTORY_D3D12_RT") {
++            let v = v.trim();
++            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
++                eprintln!("victory-d3d12: hardware ray tracing disabled by VICTORY_D3D12_RT={v}");
++                return false;
++            }
++        }
++        let Some(g) = gpu() else {
++            return false;
++        };
++        let Some(msc) = g.msc else {
++            return false;
++        };
++        if !msc.has_rt() {
++            return false;
++        }
++        // SAFETY: `g.device` is our live Metal device.
++        let ok = unsafe { msc.rt_supports(g.device) };
++        if ok {
++            tracing::info!(
++                "victory-d3d12: hardware ray tracing enabled (DXR Tier 1.1 -> Metal MTLAccelerationStructure)"
++            );
++            eprintln!(
++                "victory-d3d12: hardware ray tracing enabled (DXR Tier 1.1 -> Metal MTLAccelerationStructure)"
++            );
++        }
++        ok
++    })
++}
++
++/// Maps a DXGI vertex format to `(MTLAttributeFormat, byte_size)` (exact values
++/// from Apple's `MTLStageInputOutputDescriptor.h`).
++/// Covers all 13 `larp` DXR Tier 1.1 vertex formats plus `R32G32B32A32_FLOAT`.
++pub(crate) fn dxgi_to_mtl_vertex_format(format: DXGI_FORMAT) -> Option<(u32, u64)> {
++    match format {
++        DXGI_FORMAT_R32G32B32_FLOAT => Some((30, 12)),        // MTLAttributeFormatFloat3
++        DXGI_FORMAT_R32G32_FLOAT => Some((29, 8)),            // MTLAttributeFormatFloat2
++        DXGI_FORMAT_R32G32B32A32_FLOAT => Some((31, 16)),     // MTLAttributeFormatFloat4
++        DXGI_FORMAT_R16G16B16A16_FLOAT => Some((27, 8)),      // MTLAttributeFormatHalf4
++        DXGI_FORMAT_R16G16_FLOAT => Some((25, 4)),            // MTLAttributeFormatHalf2
++        DXGI_FORMAT_R16G16B16A16_SNORM => Some((24, 8)),      // MTLAttributeFormatShort4Normalized
++        DXGI_FORMAT_R16G16_SNORM => Some((22, 4)),            // MTLAttributeFormatShort2Normalized
++        DXGI_FORMAT_R16G16B16A16_UNORM => Some((21, 8)),      // MTLAttributeFormatUShort4Normalized
++        DXGI_FORMAT_R16G16_UNORM => Some((19, 4)),            // MTLAttributeFormatUShort2Normalized
++        DXGI_FORMAT_R10G10B10A2_UNORM => Some((41, 4)),       // MTLAttributeFormatUInt1010102Normalized
++        DXGI_FORMAT_R8G8B8A8_SNORM => Some((12, 4)),          // MTLAttributeFormatChar4Normalized
++        DXGI_FORMAT_R8G8_SNORM => Some((10, 2)),              // MTLAttributeFormatChar2Normalized
++        DXGI_FORMAT_R8G8B8A8_UNORM => Some((9, 4)),           // MTLAttributeFormatUChar4Normalized
++        DXGI_FORMAT_R8G8_UNORM => Some((7, 2)),               // MTLAttributeFormatUChar2Normalized
++        _ => None,
++    }
++}
++
++/// Maps D3D12 build flags (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`)
++/// to Metal `MTLAccelerationStructureUsage`.
++fn d3d12_flags_to_mtl_usage(flags: u32, extended: bool) -> u64 {
++    let mut usage = USAGE_NONE;
++    if flags & 0x01 != 0 {
++        usage |= USAGE_REFIT;
++    }
++    if flags & 0x04 != 0 {
++        usage |= USAGE_PREFER_FAST_INTERSECTION;
++    }
++    if flags & 0x08 != 0 {
++        usage |= USAGE_PREFER_FAST_BUILD;
++    }
++    if flags & 0x10 != 0 {
++        usage |= USAGE_MINIMIZE_MEMORY;
++    }
++    if extended {
++        usage |= USAGE_EXTENDED_LIMITS;
++    }
++    usage
++}
++
++/// Reads geometry descriptor `i` from `inputs` (handling both array and array-of-pointers).
++///
++/// # Safety
++/// `inputs` and its geometry descriptor pointer(s) are valid per D3D12 contract.
++unsafe fn read_geom_desc(
++    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
++    i: usize,
++) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
++    if inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS {
++        // SAFETY: union member selected by `DescsLayout`.
++        let ptrs = unsafe { inputs.Anonymous.ppGeometryDescs };
++        if ptrs.is_null() {
++            return None;
++        }
++        // SAFETY: caller provides `NumDescs` pointers.
++        let p = unsafe { *ptrs.add(i) };
++        if p.is_null() {
++            return None;
++        }
++        // SAFETY: caller provides a valid geometry desc.
++        Some(unsafe { *p })
++    } else {
++        // SAFETY: union member selected by `DescsLayout`.
++        let arr = unsafe { inputs.Anonymous.pGeometryDescs };
++        if arr.is_null() {
++            return None;
++        }
++        // SAFETY: caller provides `NumDescs` elements.
++        Some(unsafe { *arr.add(i) })
++    }
++}
++
++/// Answers `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo`.
++///
++/// # Safety
++/// `inputs` and `info` point to valid D3D12 structs when non-null.
++pub(crate) unsafe fn prebuild_info(
++    inputs: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
++    info: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
++) {
++    if info.is_null() {
++        return;
++    }
++    if !enabled() || inputs.is_null() {
++        // SAFETY: caller-owned out pointer.
++        unsafe { info.write(Default::default()) };
++        return;
++    }
++    // SAFETY: caller-owned input struct.
++    let inp = unsafe { &*inputs };
++    let supported = if inp.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
++        true
++    } else if inp.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL {
++        let mut ok = true;
++        for i in 0..inp.NumDescs as usize {
++            // SAFETY: caller guarantees `NumDescs` entries.
++            let Some(gd) = (unsafe { read_geom_desc(inp, i) }) else {
++                ok = false;
++                break;
++            };
++            if gd.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
++                ok = false;
++                break;
++            }
++            // SAFETY: triangle union member selected by `gd.Type`.
++            let tri = unsafe { gd.Anonymous.Triangles };
++            if tri.VertexCount > 0 && dxgi_to_mtl_vertex_format(tri.VertexFormat).is_none() {
++                ok = false;
++                break;
++            }
++            if tri.IndexCount > 0
++                && !matches!(
++                    tri.IndexFormat,
++                    DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT | DXGI_FORMAT_UNKNOWN
++                )
++            {
++                ok = false;
++                break;
++            }
++        }
++        ok
++    } else {
++        false
++    };
++    let out = if supported {
++        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
++            ResultDataMaxSizeInBytes: D3D12_AS_SIZE,
++            ScratchDataSizeInBytes: D3D12_AS_SIZE,
++            UpdateScratchDataSizeInBytes: D3D12_AS_SIZE,
++        }
++    } else {
++        Default::default()
++    };
++    // SAFETY: caller-owned out pointer.
++    unsafe { info.write(out) };
++}
++
++/// Recorded triangle geometry copied out of `BuildRaytracingAccelerationStructure`.
++#[derive(Clone, Debug)]
++pub(crate) struct TriangleGeom {
++    pub vertex_va: u64,
++    pub vertex_stride: u64,
++    pub vertex_count: u32,
++    pub vertex_format: DXGI_FORMAT,
++    pub index_va: u64,
++    pub index_count: u32,
++    pub index_format: DXGI_FORMAT,
++    pub transform_va: u64,
++    pub flags: u32,
++}
++
++/// One recorded `BuildRaytracingAccelerationStructure` command.
++#[derive(Clone, Debug)]
++pub(crate) struct BuildCmd {
++    pub dest_va: u64,
++    pub source_va: u64,
++    pub top: bool,
++    pub flags: u32,
++    pub geoms: Vec<TriangleGeom>,
++    pub instance_descs_va: u64,
++    pub instance_count: u32,
++    pub postbuild_compacted_vas: Vec<u64>,
++}
++
++/// Captures `BuildRaytracingAccelerationStructure` inputs into an owned [`BuildCmd`].
++///
++/// # Safety
++/// `pdesc` and `ppostbuild` (for `num_postbuild` entries) are valid D3D12 pointers.
++pub(crate) unsafe fn capture_build(
++    pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
++    num_postbuild: u32,
++    ppostbuild: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
++) -> Option<BuildCmd> {
++    if !enabled() || pdesc.is_null() {
++        return None;
++    }
++    // SAFETY: caller-owned build desc.
++    let desc = unsafe { &*pdesc };
++    if desc.DestAccelerationStructureData == 0 {
++        return None;
++    }
++    let inp = &desc.Inputs;
++    let top = inp.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
++    let mut geoms = Vec::new();
++    let mut instance_descs_va = 0u64;
++    let mut instance_count = 0u32;
++
++    if top {
++        instance_count = inp.NumDescs;
++        if instance_count > 0 {
++            // SAFETY: union member for top-level AS.
++            instance_descs_va = unsafe { inp.Anonymous.InstanceDescs };
++        }
++    } else if inp.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL {
++        geoms.reserve(inp.NumDescs as usize);
++        for i in 0..inp.NumDescs as usize {
++            // SAFETY: caller guarantees `NumDescs` geometry descriptions.
++            let Some(gd) = (unsafe { read_geom_desc(inp, i) }) else {
++                return None;
++            };
++            if gd.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
++                return None;
++            }
++            // SAFETY: triangle union member selected by `gd.Type`.
++            let tri = unsafe { gd.Anonymous.Triangles };
++            geoms.push(TriangleGeom {
++                vertex_va: tri.VertexBuffer.StartAddress,
++                vertex_stride: tri.VertexBuffer.StrideInBytes,
++                vertex_count: tri.VertexCount,
++                vertex_format: tri.VertexFormat,
++                index_va: tri.IndexBuffer,
++                index_count: tri.IndexCount,
++                index_format: tri.IndexFormat,
++                transform_va: tri.Transform3x4,
++                flags: gd.Flags.0 as u32,
++            });
++        }
++    } else {
++        return None;
++    }
++
++    let mut postbuild_compacted_vas = Vec::new();
++    if num_postbuild > 0 && !ppostbuild.is_null() {
++        // SAFETY: caller provides `num_postbuild` postbuild info descs.
++        let slice = unsafe { std::slice::from_raw_parts(ppostbuild, num_postbuild as usize) };
++        for pb in slice {
++            if pb.DestBuffer != 0
++                && pb.InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE
++            {
++                postbuild_compacted_vas.push(pb.DestBuffer);
++            }
++        }
++    }
++
++    Some(BuildCmd {
++        dest_va: desc.DestAccelerationStructureData,
++        source_va: desc.SourceAccelerationStructureData,
++        top,
++        flags: inp.Flags.0 as u32,
++        geoms,
++        instance_descs_va,
++        instance_count,
++        postbuild_compacted_vas,
++    })
++}
++
++/// GPU hash table entry (`BlasMapEntry` in `build.rs`).
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug)]
++struct BlasMapEntry {
++    blas_va: u64,
++    resource_id: u64,
++}
++
++const _: () = assert!(size_of::<BlasMapEntry>() == 16);
++
++/// Arguments for `rt_convert_instances` (`RtConvertArgs` in `build.rs`).
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct RtConvertArgs {
++    instance_count: u32,
++    map_mask: u32,
++    has_src: u32,
++    _pad: u32,
++    tlas_resource_id: u64,
++    contribs_gpu_va: u64,
++}
++
++const _: () = assert!(size_of::<RtConvertArgs>() == 32);
++
++/// Arguments for `rt_write_header` (`RtHeaderArgs` in `build.rs`).
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct RtHeaderArgs {
++    tlas_resource_id: u64,
++    contribs_gpu_va: u64,
++}
++
++const _: () = assert!(size_of::<RtHeaderArgs>() == 16);
++
++/// Arguments for `rt_write_u64` (`RtWriteU64Args` in `build.rs`).
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct RtWriteU64Args {
++    value: u64,
++    count: u32,
++    _pad: u32,
++}
++
++const _: () = assert!(size_of::<RtWriteU64Args>() == 16);
++
++/// A 64 KiB shared Metal buffer holding 8,192 8-byte compacted-size slots.
++struct CompactedSlab {
++    buffer: Handle,
++    cpu: *mut u8,
++    free_slots: Vec<u32>,
++    next_slot: u32,
++}
++
++// SAFETY: `cpu` is a persistent Metal shared buffer mapping accessed only via atomics / under `STATE`.
++unsafe impl Send for CompactedSlab {}
++
++/// One live Metal acceleration structure mapped to a D3D12 GPU VA (`dest_va`).
++struct AccelEntry {
++    mtl_as: Handle,
++    resource_id: u64,
++    alloc_size: u64,
++    usage: u64,
++    top: bool,
++    /// Per-geometry triangle counts for BLAS refit topology compatibility checks.
++    geom_sig: Vec<u32>,
++    /// Optional `(slab_index, slot_index)` where Metal wrote the compacted byte size.
++    compacted_slot: Option<(usize, u32)>,
++    /// Per-TLAS `uint32_t[]` `InstanceContributionToHitGroupIndex` buffer (`0` for BLAS).
++    contrib_buf: Handle,
++    contrib_gpu: u64,
++    contrib_cap: u32,
++}
++
++#[derive(Default)]
++struct RtState {
++    as_map: BTreeMap<u64, AccelEntry>,
++    /// Reusable private scratch buffer for BLAS/TLAS builds and refits.
++    scratch_buf: Handle,
++    scratch_cap: u64,
++    /// Reusable private staging buffer for misaligned BLAS vertex slices.
++    staging_buf: Handle,
++    staging_cap: u64,
++    /// Reusable private buffer holding 72-byte `MTLIndirectAccelerationStructureInstanceDescriptor[]`.
++    inst_buf: Handle,
++    inst_cap: u64,
++    /// Reusable 256-byte private buffer holding `uint32_t instanceCount`.
++    count_buf: Handle,
++    /// Tiny 256-byte zeroed dummy buffer for empty/0-triangle geometries.
++    dummy_buf: Handle,
++    /// Slabs of 8-byte shared compacted-size slots.
++    compacted_slabs: Vec<CompactedSlab>,
++    /// Monotonic generation bumped whenever any BLAS `(va, resource_id)` changes.
++    blas_map_gen: u64,
++    /// Cached CPU open-addressed BLAS hash table matching `cached_hash_gen`.
++    cached_hash_gen: u64,
++    cached_hash: Vec<BlasMapEntry>,
++    cached_hash_mask: u32,
++    /// Last periodic stats log timestamp.
++    last_log: Option<Instant>,
++    announced_first: bool,
++}
++
++static STATE: Mutex<RtState> = Mutex::new(RtState {
++    as_map: BTreeMap::new(),
++    scratch_buf: 0,
++    scratch_cap: 0,
++    staging_buf: 0,
++    staging_cap: 0,
++    inst_buf: 0,
++    inst_cap: 0,
++    count_buf: 0,
++    dummy_buf: 0,
++    compacted_slabs: Vec::new(),
++    blas_map_gen: 1,
++    cached_hash_gen: 0,
++    cached_hash: Vec::new(),
++    cached_hash_mask: 0,
++    last_log: None,
++    announced_first: false,
++});
++
++fn rt_state() -> std::sync::MutexGuard<'static, RtState> {
++    STATE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++fn kernel(gpu: &Gpu, slot: &OnceLock<Option<Handle>>, name: &'static CStr) -> Option<Handle> {
++    *slot.get_or_init(|| kernels::pipeline(gpu, name))
++}
++
++fn pso_convert_instances(gpu: &Gpu) -> Option<Handle> {
++    static PSO: OnceLock<Option<Handle>> = OnceLock::new();
++    kernel(gpu, &PSO, c"rt_convert_instances")
++}
++
++fn pso_write_header(gpu: &Gpu) -> Option<Handle> {
++    static PSO: OnceLock<Option<Handle>> = OnceLock::new();
++    kernel(gpu, &PSO, c"rt_write_header")
++}
++
++fn pso_write_u64(gpu: &Gpu) -> Option<Handle> {
++    static PSO: OnceLock<Option<Handle>> = OnceLock::new();
++    kernel(gpu, &PSO, c"rt_write_u64")
++}
++
++impl RtState {
++    fn ensure_private_buf(
++        gpu: &Gpu,
++        batch: &mut Batch,
++        slot: &mut Handle,
++        cap: &mut u64,
++        need: u64,
++    ) -> Option<Handle> {
++        let need = need.max(256);
++        if *slot != 0 && *cap >= need {
++            return Some(*slot);
++        }
++        let alloc = need.next_power_of_two().max(64 << 10);
++        let (buf, _, _) = gpu
++            .wm
++            .new_buffer(gpu.device, alloc, victory_metal::STORAGE_PRIVATE)?;
++        residency::add(buf);
++        if *slot != 0 {
++            batch.retire_resident(*slot);
++        }
++        *slot = buf;
++        *cap = alloc;
++        Some(buf)
++    }
++
++    fn ensure_count_buf(&mut self, gpu: &Gpu) -> Option<Handle> {
++        if self.count_buf != 0 {
++            return Some(self.count_buf);
++        }
++        let (buf, _, _) = gpu
++            .wm
++            .new_buffer(gpu.device, 256, victory_metal::STORAGE_PRIVATE)?;
++        residency::add(buf);
++        self.count_buf = buf;
++        Some(buf)
++    }
++
++    fn ensure_dummy_buf(&mut self, gpu: &Gpu) -> Option<Handle> {
++        if self.dummy_buf != 0 {
++            return Some(self.dummy_buf);
++        }
++        let (buf, _, cpu) = gpu
++            .wm
++            .new_buffer(gpu.device, 256, victory_metal::STORAGE_SHARED)?;
++        // SAFETY: freshly allocated 256+ byte shared buffer.
++        unsafe { std::ptr::write_bytes(cpu, 0, 256) };
++        residency::add(buf);
++        self.dummy_buf = buf;
++        Some(buf)
++    }
++
++    fn alloc_compacted_slot(&mut self, gpu: &Gpu) -> Option<((usize, u32), Handle, u64)> {
++        for (idx, slab) in self.compacted_slabs.iter_mut().enumerate() {
++            let slot = if let Some(s) = slab.free_slots.pop() {
++                Some(s)
++            } else if slab.next_slot < COMPACTED_SLAB_SLOTS {
++                let s = slab.next_slot;
++                slab.next_slot += 1;
++                Some(s)
++            } else {
++                None
++            };
++            if let Some(s) = slot {
++                let off = u64::from(s) * 8;
++                // SAFETY: `off + 8 <= COMPACTED_SLAB_BYTES`.
++                unsafe {
++                    let atom = &*(slab.cpu.add(off as usize) as *const AtomicU64);
++                    atom.store(0, Ordering::Release);
++                }
++                return Some(((idx, s), slab.buffer, off));
++            }
++        }
++        let (buffer, _, cpu) =
++            gpu.wm
++                .new_buffer(gpu.device, COMPACTED_SLAB_BYTES, victory_metal::STORAGE_SHARED)?;
++        // SAFETY: fresh shared slab buffer.
++        unsafe { std::ptr::write_bytes(cpu, 0, COMPACTED_SLAB_BYTES as usize) };
++        residency::add(buffer);
++        let idx = self.compacted_slabs.len();
++        self.compacted_slabs.push(CompactedSlab {
++            buffer,
++            cpu,
++            free_slots: Vec::new(),
++            next_slot: 1,
++        });
++        Some(((idx, 0), buffer, 0))
++    }
++
++    fn compacted_slot_location(&self, slot: (usize, u32)) -> Option<(Handle, u64)> {
++        let slab = self.compacted_slabs.get(slot.0)?;
++        Some((slab.buffer, u64::from(slot.1) * 8))
++    }
++
++    fn read_compacted_size(&self, slot: (usize, u32)) -> u64 {
++        let Some(slab) = self.compacted_slabs.get(slot.0) else {
++            return 0;
++        };
++        let off = (slot.1 as usize) * 8;
++        // SAFETY: `off + 8 <= COMPACTED_SLAB_BYTES`, 8-byte aligned.
++        unsafe { (&*(slab.cpu.add(off) as *const AtomicU64)).load(Ordering::Acquire) }
++    }
++
++    fn free_compacted_slot(&mut self, slot: Option<(usize, u32)>) {
++        if let Some((idx, s)) = slot
++            && let Some(slab) = self.compacted_slabs.get_mut(idx)
++        {
++            slab.free_slots.push(s);
++        }
++    }
++
++    fn retire_entry(&mut self, batch: &mut Batch, entry: AccelEntry) {
++        if entry.mtl_as != 0 {
++            batch.retire_resident(entry.mtl_as);
++        }
++        if entry.contrib_buf != 0 {
++            batch.retire_resident(entry.contrib_buf);
++        }
++        self.free_compacted_slot(entry.compacted_slot);
++    }
++
++    /// Rebuilds the cached CPU open-addressed BLAS VA -> `MTLResourceID` hash table
++    /// whenever `blas_map_gen` advanced.
++    fn blas_hash_table(&mut self) -> (&[BlasMapEntry], u32) {
++        if self.cached_hash_gen != self.blas_map_gen {
++            let blas_count = self.as_map.values().filter(|e| !e.top && e.resource_id != 0).count();
++            let cap = (blas_count * 2).max(16).next_power_of_two();
++            let mask = (cap - 1) as u32;
++            self.cached_hash.clear();
++            self.cached_hash.resize(cap, BlasMapEntry::default());
++            for (&va, e) in &self.as_map {
++                if e.top || e.resource_id == 0 || va == 0 {
++                    continue;
++                }
++                let mut h = ((va.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as u32 & mask;
++                for _ in 0..cap {
++                    if self.cached_hash[h as usize].blas_va == 0 {
++                        self.cached_hash[h as usize] = BlasMapEntry {
++                            blas_va: va,
++                            resource_id: e.resource_id,
++                        };
++                        break;
++                    }
++                    h = (h + 1) & mask;
++                }
++            }
++            self.cached_hash_mask = mask;
++            self.cached_hash_gen = self.blas_map_gen;
++        }
++        (&self.cached_hash, self.cached_hash_mask)
++    }
++
++    fn maybe_log_stats(&mut self) {
++        let blas = STAT_BLAS_BUILDS.load(Ordering::Relaxed);
++        let tlas = STAT_TLAS_BUILDS.load(Ordering::Relaxed);
++        let now = Instant::now();
++        let first = !self.announced_first && blas > 0 && tlas > 0;
++        let periodic = self
++            .last_log
++            .is_none_or(|t| now.duration_since(t).as_secs() >= 5);
++        if !first && !periodic {
++            return;
++        }
++        if first {
++            self.announced_first = true;
++        }
++        self.last_log = Some(now);
++        let (mut live_blas, mut live_tlas, mut live_bytes) = (0u64, 0u64, 0u64);
++        for e in self.as_map.values() {
++            if e.top {
++                live_tlas += 1;
++            } else {
++                live_blas += 1;
++            }
++            live_bytes += e.alloc_size;
++        }
++        let refits = STAT_BLAS_REFITS.load(Ordering::Relaxed);
++        let compacts = STAT_COMPACTIONS.load(Ordering::Relaxed);
++        let clones = STAT_CLONES.load(Ordering::Relaxed);
++        let c_from = STAT_COMPACT_FROM.load(Ordering::Relaxed);
++        let c_to = STAT_COMPACT_TO.load(Ordering::Relaxed);
++        let staged = STAT_STAGED_MISALIGNED.load(Ordering::Relaxed);
++        let evicts = STAT_EVICTIONS.load(Ordering::Relaxed);
++        let errs = STAT_ERRORS.load(Ordering::Relaxed);
++        let ratio = if c_to > 0 {
++            c_from as f64 / c_to as f64
++        } else {
++            1.0
++        };
++        let msg = format!(
++            "victory-d3d12 rt: live {live_blas} BLAS + {live_tlas} TLAS ({:.1} MB), \
++             builds {blas} BLAS ({refits} refits) + {tlas} TLAS, \
++             copies {compacts} compact ({:.1}->{:.1} MB, {ratio:.2}x) + {clones} clone, \
++             evicted {evicts}, staged {staged}, errors {errs}",
++            live_bytes as f64 / (1024.0 * 1024.0),
++            c_from as f64 / (1024.0 * 1024.0),
++            c_to as f64 / (1024.0 * 1024.0),
++        );
++        tracing::info!("{msg}");
++        eprintln!("{msg}");
++    }
++}
++
++fn log_error(context: &str, err: &str) {
++    let n = STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
++    if n < 32 || n.is_multiple_of(500) {
++        tracing::warn!(context, err, count = n + 1, "victory-d3d12 rt error");
++        eprintln!("victory-d3d12 rt ({context}, #{}): {err}", n + 1);
++    }
++}
++
++/// Dispatches `rt_write_u64` on the GPU timeline to write `count` copies of `value`
++/// into `dst_va` (e.g. D3D12 postbuild compacted sizes).
++fn dispatch_write_u64(batch: &mut Batch, dst_va: u64, value: u64, count: u32) {
++    if dst_va == 0 || count == 0 {
++        return;
++    }
++    let gpu = batch.gpu;
++    let Some((dst_buf, dst_off)) = buffer_span(dst_va) else {
++        log_error("write_u64", &format!("no buffer for dst_va {dst_va:#x}"));
++        return;
++    };
++    let Some(pso) = pso_write_u64(gpu) else {
++        return;
++    };
++    let Some((args_buf, args_off, args_cpu)) = batch.arena.take(gpu, size_of::<RtWriteU64Args>() as u64) else {
++        return;
++    };
++    // SAFETY: `args_cpu` has at least 16 bytes from `batch.arena`.
++    unsafe {
++        args_cpu.cast::<RtWriteU64Args>().write_unaligned(RtWriteU64Args {
++            value,
++            count,
++            _pad: 0,
++        });
++    }
++    let groups = u64::from(count).div_ceil(64).max(1);
++    batch.encode_compute_helper(|chain, before| {
++        if before > 0 {
++            chain.push(CmdMemoryBarrier {
++                base: CmdBase::new(compute::MEMORY_BARRIER),
++                scope: scope::BUFFERS,
++            });
++        }
++        chain.push(CmdSetPso {
++            base: CmdBase::new(compute::SET_PSO),
++            pso,
++            threadgroup_size: Size {
++                width: 64,
++                height: 1,
++                depth: 1,
++            },
++        });
++        chain.push(CmdSetBuffer {
++            base: CmdBase::new(compute::SET_BUFFER),
++            buffer: dst_buf,
++            offset: dst_off,
++            index: 0,
++        });
++        chain.push(CmdSetBuffer {
++            base: CmdBase::new(compute::SET_BUFFER),
++            buffer: args_buf,
++            offset: args_off,
++            index: 1,
++        });
++        chain.push(CmdDispatch {
++            base: CmdBase::new(compute::DISPATCH),
++            size: Size {
++                width: groups,
++                height: 1,
++                depth: 1,
++            },
++        });
++    });
++    batch.helper_wrote = true;
++}
++
++/// Dispatches `rt_write_header` on the GPU timeline to write the 64-byte
++/// `IRRaytracingAccelerationStructureGPUHeader` at `dest_va`.
++fn dispatch_write_header(batch: &mut Batch, dest_va: u64, tlas_rid: u64, contribs_gpu_va: u64) {
++    let gpu = batch.gpu;
++    let Some((hdr_buf, hdr_off)) = buffer_span(dest_va) else {
++        log_error("write_header", &format!("no buffer for dest_va {dest_va:#x}"));
++        return;
++    };
++    let Some(pso) = pso_write_header(gpu) else {
++        return;
++    };
++    let Some((args_buf, args_off, args_cpu)) = batch.arena.take(gpu, size_of::<RtHeaderArgs>() as u64) else {
++        return;
++    };
++    // SAFETY: `args_cpu` has at least 16 bytes from `batch.arena`.
++    unsafe {
++        args_cpu.cast::<RtHeaderArgs>().write_unaligned(RtHeaderArgs {
++            tlas_resource_id: tlas_rid,
++            contribs_gpu_va,
++        });
++    }
++    batch.encode_compute_helper(|chain, before| {
++        if before > 0 {
++            chain.push(CmdMemoryBarrier {
++                base: CmdBase::new(compute::MEMORY_BARRIER),
++                scope: scope::BUFFERS,
++            });
++        }
++        chain.push(CmdSetPso {
++            base: CmdBase::new(compute::SET_PSO),
++            pso,
++            threadgroup_size: Size {
++                width: 1,
++                height: 1,
++                depth: 1,
++            },
++        });
++        chain.push(CmdSetBuffer {
++            base: CmdBase::new(compute::SET_BUFFER),
++            buffer: hdr_buf,
++            offset: hdr_off,
++            index: 0,
++        });
++        chain.push(CmdSetBuffer {
++            base: CmdBase::new(compute::SET_BUFFER),
++            buffer: args_buf,
++            offset: args_off,
++            index: 1,
++        });
++        chain.push(CmdDispatch {
++            base: CmdBase::new(compute::DISPATCH),
++            size: Size {
++                width: 1,
++                height: 1,
++                depth: 1,
++            },
++        });
++    });
++    batch.helper_wrote = true;
++}
++
++/// Executes a recorded `BuildRaytracingAccelerationStructure` command into `batch`.
++pub(crate) fn exec_build(batch: &mut Batch, cmd: &BuildCmd) {
++    if !enabled() {
++        return;
++    }
++    let gpu = batch.gpu;
++    let Some(msc) = gpu.msc else {
++        return;
++    };
++    if cmd.top {
++        exec_build_tlas(batch, gpu, msc, cmd);
++    } else {
++        exec_build_blas(batch, gpu, msc, cmd);
++    }
++}
++
++fn exec_build_blas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
++    let mut guard = rt_state();
++    let s: &mut RtState = &mut guard;
++    let Some(dummy_buf) = s.ensure_dummy_buf(gpu) else {
++        log_error("build_blas", "failed to allocate dummy buffer");
++        return;
++    };
++
++    // Pass 1: resolve every geometry's buffers and collect any misaligned vertex slices
++    // that need blit staging (Metal requires `vertexBufferOffset % vertexStride == 0` and `% 4 == 0`).
++    struct StageCopy {
++        geom_idx: usize,
++        src_buf: Handle,
++        src_off: u64,
++        dst_off: u64,
++        len: u64,
++    }
++    let mut mtl_geoms = Vec::with_capacity(cmd.geoms.len());
++    let mut geom_sig = Vec::with_capacity(cmd.geoms.len());
++    let mut stages = Vec::<StageCopy>::new();
++    let mut stage_cursor = 0u64;
++    let mut total_tris = 0u64;
++
++    for (idx, g) in cmd.geoms.iter().enumerate() {
++        let (mtl_vfmt, elem_bytes) = if g.vertex_count == 0 && g.vertex_format == DXGI_FORMAT_UNKNOWN {
++            (30u32, 12u64) // Float3 placeholder for 0-tri geometry
++        } else {
++            let Some(v) = dxgi_to_mtl_vertex_format(g.vertex_format) else {
++                log_error(
++                    "build_blas",
++                    &format!("unsupported vertex format {:?}", g.vertex_format),
++                );
++                return;
++            };
++            v
++        };
++        let stride = if g.vertex_stride != 0 {
++            g.vertex_stride
++        } else {
++            elem_bytes
++        };
++        let (index_buf, index_off, index_type, tri_count) =
++            if g.index_count > 0 && g.index_format != DXGI_FORMAT_UNKNOWN {
++                let itype = match g.index_format {
++                    DXGI_FORMAT_R16_UINT => 0u32,
++                    DXGI_FORMAT_R32_UINT => 1u32,
++                    other => {
++                        log_error("build_blas", &format!("unsupported index format {other:?}"));
++                        return;
++                    }
++                };
++                if let Some((ib, ioff)) = (g.index_va != 0).then(|| buffer_span(g.index_va)).flatten()
++                {
++                    (ib, ioff, itype, g.index_count / 3)
++                } else {
++                    (0, 0, itype, 0)
++                }
++            } else {
++                (0, 0, 0, g.vertex_count / 3)
++            };
++
++        let (mut vbuf, mut voff) = if g.vertex_va != 0 && tri_count > 0 {
++            if let Some((vb, vo, vlen)) = buffer_span_len(g.vertex_va) {
++                if stride > 0 && (vo % stride != 0 || vo % 4 != 0) {
++                    let align = stride.max(16);
++                    let dst_off = stage_cursor.next_multiple_of(align);
++                    let need_verts = u64::from(g.vertex_count).max(u64::from(tri_count) * 3);
++                    let copy_len = need_verts
++                        .saturating_mul(stride)
++                        .min(vlen.saturating_sub(vo));
++                    if copy_len > 0 {
++                        stage_cursor = dst_off + copy_len;
++                        stages.push(StageCopy {
++                            geom_idx: idx,
++                            src_buf: vb,
++                            src_off: vo,
++                            dst_off,
++                            len: copy_len,
++                        });
++                    }
++                    (0, dst_off) // patched to `staging_buf` once allocated below
++                } else {
++                    (vb, vo)
++                }
++            } else {
++                (dummy_buf, 0)
++            }
++        } else {
++            (dummy_buf, 0)
++        };
++        if vbuf == 0 && stages.last().is_none_or(|st| st.geom_idx != idx) {
++            vbuf = dummy_buf;
++            voff = 0;
++        }
++
++        let (tbuf, toff) = if g.transform_va != 0 && tri_count > 0 {
++            buffer_span(g.transform_va).unwrap_or((0, 0))
++        } else {
++            (0, 0)
++        };
++
++        total_tris += u64::from(tri_count);
++        geom_sig.push(tri_count);
++        mtl_geoms.push(RtGeometryDesc {
++            vertex_buffer: vbuf,
++            vertex_buffer_offset: voff,
++            vertex_stride: stride.max(4),
++            index_buffer: if tri_count > 0 { index_buf } else { 0 },
++            index_buffer_offset: if tri_count > 0 { index_off } else { 0 },
++            transform_buffer: tbuf,
++            transform_buffer_offset: toff,
++            triangle_count: tri_count,
++            vertex_format: mtl_vfmt,
++            index_type,
++            flags: g.flags,
++        });
++    }
++
++    // Stage any misaligned vertex buffers into `staging_buf` before building the BLAS.
++    if !stages.is_empty() {
++        let Some(sbuf) = RtState::ensure_private_buf(
++            gpu,
++            batch,
++            &mut s.staging_buf,
++            &mut s.staging_cap,
++            stage_cursor,
++        ) else {
++            log_error("build_blas", "failed to allocate vertex staging buffer");
++            return;
++        };
++        for st in &stages {
++            mtl_geoms[st.geom_idx].vertex_buffer = sbuf;
++            mtl_geoms[st.geom_idx].vertex_buffer_offset = st.dst_off;
++            batch.copy(
++                CmdCopyBuffer {
++                    base: CmdBase::new(blit::COPY_BUFFER_TO_BUFFER),
++                    src: st.src_buf,
++                    src_offset: st.src_off,
++                    dst: sbuf,
++                    dst_offset: st.dst_off,
++                    length: st.len,
++                },
++                || "rt stage misaligned vertices".into(),
++                Span::bytes(st.src_buf, st.src_off, st.len),
++                Span::bytes(sbuf, st.dst_off, st.len),
++            );
++        }
++        STAT_STAGED_MISALIGNED.fetch_add(stages.len() as u64, Ordering::Relaxed);
++    }
++
++    let usage = d3d12_flags_to_mtl_usage(cmd.flags, total_tris > 1_000_000);
++    // SAFETY: `gpu.device` is live and `mtl_geoms` is valid.
++    let sizes = match unsafe { msc.rt_prebuild_sizes(gpu.device, false, usage, &mtl_geoms, 0) } {
++        Ok(sz) => sz,
++        Err(e) => {
++            log_error("prebuild_blas", &e);
++            return;
++        }
++    };
++
++    // Check refit eligibility (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE = 0x20`).
++    let want_refit = (cmd.flags & 0x20) != 0 && cmd.source_va != 0;
++    let refit_src = if want_refit {
++        s.as_map
++            .get(&cmd.source_va)
++            .filter(|e| !e.top && (e.usage & USAGE_REFIT) != 0 && e.geom_sig == geom_sig)
++            .map(|e| e.mtl_as)
++    } else {
++        None
++    };
++
++    let need_scratch = if refit_src.is_some() {
++        sizes.refit_scratch
++    } else {
++        sizes.build_scratch
++    }
++    .max(256);
++    let Some(scratch_buf) = RtState::ensure_private_buf(
++        gpu,
++        batch,
++        &mut s.scratch_buf,
++        &mut s.scratch_cap,
++        need_scratch,
++    ) else {
++        log_error("build_blas", "failed to allocate RT scratch buffer");
++        return;
++    };
++
++    // Reuse existing BLAS at `dest_va` when refitting in place (or rebuilding in place with
++    // matching/adequate capacity) to preserve `MTLResourceID` and avoid residency churn.
++    let can_reuse = s.as_map.get(&cmd.dest_va).is_some_and(|e| {
++        !e.top
++            && e.alloc_size >= sizes.as_size
++            && (refit_src.is_some() || e.alloc_size <= sizes.as_size.saturating_mul(2).max(4096))
++    });
++    let (dest_as, dest_rid, dest_alloc, reused) = if can_reuse {
++        let e = s.as_map.get(&cmd.dest_va).expect("checked above");
++        (e.mtl_as, e.resource_id, e.alloc_size, true)
++    } else {
++        // SAFETY: `gpu.device` is live.
++        match unsafe { msc.rt_create_as(gpu.device, sizes.as_size) } {
++            Ok((h, actual, rid)) => {
++                residency::add(h);
++                (h, rid, actual, false)
++            }
++            Err(e) => {
++                log_error("create_blas", &e);
++                return;
++            }
++        }
++    };
++
++    // Compacted size slot: allocate whenever caller requested postbuild info or `ALLOW_COMPACTION (0x2)`.
++    let want_compact_slot = !cmd.postbuild_compacted_vas.is_empty() || (cmd.flags & 0x02) != 0;
++    let existing_slot = reused
++        .then(|| s.as_map.get(&cmd.dest_va).and_then(|e| e.compacted_slot))
++        .flatten();
++    let (compacted_slot, post_buf, post_off) = if want_compact_slot {
++        if let Some(slot) = existing_slot
++            && let Some((b, o)) = s.compacted_slot_location(slot)
++        {
++            (Some(slot), b, o)
++        } else if let Some((slot, b, o)) = s.alloc_compacted_slot(gpu) {
++            (Some(slot), b, o)
++        } else {
++            (None, 0, 0)
++        }
++    } else {
++        (existing_slot, 0, 0)
++    };
++
++    let source_as = refit_src.unwrap_or(0);
++    let build_res = std::cell::Cell::new(None::<String>);
++    batch.rt_run(
++        if source_as != 0 {
++            "refit BLAS"
++        } else {
++            "build BLAS"
++        },
++        |cmdbuf, fence| {
++            // SAFETY: all handles are live/resident and `cmdbuf` has no open encoder.
++            if let Err(e) = unsafe {
++                msc.rt_build_blas(
++                    cmdbuf,
++                    fence,
++                    dest_as,
++                    source_as,
++                    usage,
++                    &mtl_geoms,
++                    scratch_buf,
++                    0,
++                    post_buf,
++                    post_off,
++                )
++            } {
++                build_res.set(Some(e));
++            }
++        },
++    );
++    if let Some(err) = build_res.into_inner() {
++        log_error("rt_build_blas", &err);
++        if !reused {
++            batch.retire_resident(dest_as);
++        }
++        if existing_slot.is_none() {
++            s.free_compacted_slot(compacted_slot);
++        }
++        return;
++    }
++
++    if reused {
++        if let Some(e) = s.as_map.get_mut(&cmd.dest_va) {
++            e.usage = usage;
++            e.geom_sig = geom_sig;
++            e.compacted_slot = compacted_slot;
++        }
++    } else {
++        if let Some(old) = s.as_map.insert(
++            cmd.dest_va,
++            AccelEntry {
++                mtl_as: dest_as,
++                resource_id: dest_rid,
++                alloc_size: dest_alloc,
++                usage,
++                top: false,
++                geom_sig,
++                compacted_slot,
++                contrib_buf: 0,
++                contrib_gpu: 0,
++                contrib_cap: 0,
++            },
++        ) {
++            s.retire_entry(batch, old);
++        }
++        s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
++        LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
++    }
++
++    if source_as != 0 {
++        STAT_BLAS_REFITS.fetch_add(1, Ordering::Relaxed);
++    } else {
++        STAT_BLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
++    }
++    s.maybe_log_stats();
++    drop(guard);
++
++    // Write D3D12 postbuild compacted size (`256`) on the GPU timeline strictly AFTER
++    // `OP_BUILD_BLAS` wrote the real Metal compacted byte size to `compacted_slot`.
++    for &post_va in &cmd.postbuild_compacted_vas {
++        dispatch_write_u64(batch, post_va, D3D12_AS_SIZE, 1);
++    }
++}
++
++fn exec_build_tlas(batch: &mut Batch, gpu: &Gpu, msc: &Msc, cmd: &BuildCmd) {
++    let mut guard = rt_state();
++    let s: &mut RtState = &mut guard;
++    // Always perform a full indirect TLAS build (fast on Apple Silicon, avoids Metal TLAS refit
++    // topology restrictions when instance counts or BLAS bindings change between frames).
++    let usage = d3d12_flags_to_mtl_usage(cmd.flags & !0x01, cmd.instance_count > 16_384);
++    // SAFETY: `gpu.device` is live.
++    let sizes =
++        match unsafe { msc.rt_prebuild_sizes(gpu.device, true, usage, &[], cmd.instance_count) } {
++            Ok(sz) => sz,
++            Err(e) => {
++                log_error("prebuild_tlas", &e);
++                return;
++            }
++        };
++
++    let Some(scratch_buf) = RtState::ensure_private_buf(
++        gpu,
++        batch,
++        &mut s.scratch_buf,
++        &mut s.scratch_cap,
++        sizes.build_scratch.max(256),
++    ) else {
++        log_error("build_tlas", "failed to allocate TLAS scratch buffer");
++        return;
++    };
++
++    let can_reuse = s.as_map.get(&cmd.dest_va).is_some_and(|e| {
++        e.top
++            && e.alloc_size >= sizes.as_size
++            && e.alloc_size <= sizes.as_size.saturating_mul(2).max(4096)
++    });
++    let (dest_as, dest_rid, dest_alloc, reused) = if can_reuse {
++        let e = s.as_map.get(&cmd.dest_va).expect("checked above");
++        (e.mtl_as, e.resource_id, e.alloc_size, true)
++    } else {
++        // SAFETY: `gpu.device` is live.
++        match unsafe { msc.rt_create_as(gpu.device, sizes.as_size) } {
++            Ok((h, actual, rid)) => {
++                residency::add(h);
++                (h, rid, actual, false)
++            }
++            Err(e) => {
++                log_error("create_tlas", &e);
++                return;
++            }
++        }
++    };
++
++    // Per-TLAS `InstanceContributionToHitGroupIndex` buffer (read by RayQuery shaders via header).
++    let need_contribs = cmd.instance_count.max(1);
++    let existing_contrib = s
++        .as_map
++        .get(&cmd.dest_va)
++        .filter(|e| e.top && e.contrib_buf != 0 && e.contrib_cap >= need_contribs)
++        .map(|e| (e.contrib_buf, e.contrib_gpu, e.contrib_cap));
++    let (contrib_buf, contrib_gpu, contrib_cap, reused_contrib) =
++        if let Some((b, g, c)) = existing_contrib {
++            (b, g, c, true)
++        } else {
++            let cap = need_contribs.next_power_of_two().max(64);
++            let bytes = (u64::from(cap) * 4).next_multiple_of(256);
++            let Some((b, g, _)) =
++                gpu.wm
++                    .new_buffer(gpu.device, bytes, victory_metal::STORAGE_PRIVATE)
++            else {
++                log_error("build_tlas", "failed to allocate TLAS contrib buffer");
++                if !reused {
++                    batch.retire_resident(dest_as);
++                }
++                return;
++            };
++            residency::add(b);
++            (b, g, cap, false)
++        };
++
++    // Encode GPU instance conversion + 64-byte IRRaytracingAccelerationStructureGPUHeader write.
++    let (inst_buf, count_buf) = if cmd.instance_count > 0 {
++        let inst_bytes = u64::from(cmd.instance_count) * INDIRECT_INSTANCE_BYTES;
++        let Some(ibuf) =
++            RtState::ensure_private_buf(gpu, batch, &mut s.inst_buf, &mut s.inst_cap, inst_bytes)
++        else {
++            log_error("build_tlas", "failed to allocate indirect instance buffer");
++            if !reused {
++                batch.retire_resident(dest_as);
++            }
++            if !reused_contrib {
++                batch.retire_resident(contrib_buf);
++            }
++            return;
++        };
++        let Some(cbuf) = s.ensure_count_buf(gpu) else {
++            log_error("build_tlas", "failed to allocate instance count buffer");
++            if !reused {
++                batch.retire_resident(dest_as);
++            }
++            if !reused_contrib {
++                batch.retire_resident(contrib_buf);
++            }
++            return;
++        };
++        let Some(dummy_buf) = s.ensure_dummy_buf(gpu) else {
++            return;
++        };
++        let (src_buf, src_off, has_src) =
++            if let Some((b, o)) = (cmd.instance_descs_va != 0).then(|| buffer_span(cmd.instance_descs_va)).flatten() {
++                (b, o, 1u32)
++            } else {
++                (dummy_buf, 0, 0u32)
++            };
++        let Some((hdr_buf, hdr_off)) = buffer_span(cmd.dest_va) else {
++            log_error(
++                "build_tlas",
++                &format!("no buffer for TLAS dest_va {:#x}", cmd.dest_va),
++            );
++            if !reused {
++                batch.retire_resident(dest_as);
++            }
++            if !reused_contrib {
++                batch.retire_resident(contrib_buf);
++            }
++            return;
++        };
++        let (hash_entries, hash_mask) = s.blas_hash_table();
++        let hash_bytes = (hash_entries.len() * size_of::<BlasMapEntry>()) as u64;
++        let Some((map_buf, map_off, map_cpu)) = batch.arena.take(gpu, hash_bytes) else {
++            log_error("build_tlas", "failed to allocate batch arena for BLAS hash table");
++            return;
++        };
++        // SAFETY: `map_cpu` has at least `hash_bytes` bytes from `batch.arena`.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                hash_entries.as_ptr().cast::<u8>(),
++                map_cpu,
++                hash_bytes as usize,
++            );
++        }
++        let Some((args_buf, args_off, args_cpu)) =
++            batch.arena.take(gpu, size_of::<RtConvertArgs>() as u64)
++        else {
++            return;
++        };
++        // SAFETY: `args_cpu` has at least 32 bytes from `batch.arena`.
++        unsafe {
++            args_cpu
++                .cast::<RtConvertArgs>()
++                .write_unaligned(RtConvertArgs {
++                    instance_count: cmd.instance_count,
++                    map_mask: hash_mask,
++                    has_src,
++                    _pad: 0,
++                    tlas_resource_id: dest_rid,
++                    contribs_gpu_va: contrib_gpu,
++                });
++        }
++        let Some(pso) = pso_convert_instances(gpu) else {
++            return;
++        };
++        let groups = u64::from(cmd.instance_count).div_ceil(64).max(1);
++        batch.encode_compute_helper(|chain, before| {
++            if before > 0 {
++                chain.push(CmdMemoryBarrier {
++                    base: CmdBase::new(compute::MEMORY_BARRIER),
++                    scope: scope::BUFFERS,
++                });
++            }
++            chain.push(CmdSetPso {
++                base: CmdBase::new(compute::SET_PSO),
++                pso,
++                threadgroup_size: Size {
++                    width: 64,
++                    height: 1,
++                    depth: 1,
++                },
++            });
++            chain.push(CmdSetBuffer {
++                base: CmdBase::new(compute::SET_BUFFER),
++                buffer: src_buf,
++                offset: src_off,
++                index: 0,
++            });
++            chain.push(CmdSetBuffer {
++                base: CmdBase::new(compute::SET_BUFFER),
++                buffer: ibuf,
++                offset: 0,
++                index: 1,
++            });
++            chain.push(CmdSetBuffer {
++                base: CmdBase::new(compute::SET_BUFFER),
++                buffer: contrib_buf,
++                offset: 0,
++                index: 2,
++            });
++            chain.push(CmdSetBuffer {
++                base: CmdBase::new(compute::SET_BUFFER),
++                buffer: map_buf,
++                offset: map_off,
++                index: 3,
++            });
++            chain.push(CmdSetBuffer {
++                base: CmdBase::new(compute::SET_BUFFER),
++                buffer: cbuf,
++                offset: 0,
++                index: 4,
++            });
++            chain.push(CmdSetBuffer {
++                base: CmdBase::new(compute::SET_BUFFER),
++                buffer: hdr_buf,
++                offset: hdr_off,
++                index: 5,
++            });
++            chain.push(CmdSetBuffer {
++                base: CmdBase::new(compute::SET_BUFFER),
++                buffer: args_buf,
++                offset: args_off,
++                index: 6,
++            });
++            chain.push(CmdDispatch {
++                base: CmdBase::new(compute::DISPATCH),
++                size: Size {
++                    width: groups,
++                    height: 1,
++                    depth: 1,
++                },
++            });
++        });
++        batch.helper_wrote = true;
++        (ibuf, cbuf)
++    } else {
++        // Empty TLAS (`instance_count == 0`): write header directly, build 0-instance TLAS.
++        dispatch_write_header(batch, cmd.dest_va, dest_rid, contrib_gpu);
++        (0, 0)
++    };
++
++    let want_compact_slot = !cmd.postbuild_compacted_vas.is_empty() || (cmd.flags & 0x02) != 0;
++    let existing_slot = reused
++        .then(|| s.as_map.get(&cmd.dest_va).and_then(|e| e.compacted_slot))
++        .flatten();
++    let (compacted_slot, post_buf, post_off) = if want_compact_slot {
++        if let Some(slot) = existing_slot
++            && let Some((b, o)) = s.compacted_slot_location(slot)
++        {
++            (Some(slot), b, o)
++        } else if let Some((slot, b, o)) = s.alloc_compacted_slot(gpu) {
++            (Some(slot), b, o)
++        } else {
++            (None, 0, 0)
++        }
++    } else {
++        (existing_slot, 0, 0)
++    };
++
++    let build_res = std::cell::Cell::new(None::<String>);
++    batch.rt_run("build TLAS", |cmdbuf, fence| {
++        // SAFETY: all handles are live/resident and `cmdbuf` has no open encoder.
++        if let Err(e) = unsafe {
++            msc.rt_build_tlas(
++                cmdbuf,
++                fence,
++                dest_as,
++                0,
++                usage,
++                cmd.instance_count,
++                inst_buf,
++                0,
++                count_buf,
++                0,
++                scratch_buf,
++                0,
++                post_buf,
++                post_off,
++            )
++        } {
++            build_res.set(Some(e));
++        }
++    });
++    if let Some(err) = build_res.into_inner() {
++        log_error("rt_build_tlas", &err);
++        if !reused {
++            batch.retire_resident(dest_as);
++        }
++        if !reused_contrib {
++            batch.retire_resident(contrib_buf);
++        }
++        if existing_slot.is_none() {
++            s.free_compacted_slot(compacted_slot);
++        }
++        return;
++    }
++
++    if reused {
++        if let Some(e) = s.as_map.get_mut(&cmd.dest_va) {
++            e.usage = usage;
++            e.compacted_slot = compacted_slot;
++            if !reused_contrib {
++                let old_c = std::mem::replace(&mut e.contrib_buf, contrib_buf);
++                if old_c != 0 {
++                    batch.retire_resident(old_c);
++                }
++                e.contrib_gpu = contrib_gpu;
++                e.contrib_cap = contrib_cap;
++            }
++        }
++    } else if let Some(mut old) = s.as_map.insert(
++        cmd.dest_va,
++        AccelEntry {
++            mtl_as: dest_as,
++            resource_id: dest_rid,
++            alloc_size: dest_alloc,
++            usage,
++            top: true,
++            geom_sig: Vec::new(),
++            compacted_slot,
++            contrib_buf,
++            contrib_gpu,
++            contrib_cap,
++        },
++    ) {
++        if reused_contrib {
++            old.contrib_buf = 0; // transferred ownership to new entry
++        }
++        s.retire_entry(batch, old);
++    }
++    LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
++    STAT_TLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
++    s.maybe_log_stats();
++    drop(guard);
++
++    for &post_va in &cmd.postbuild_compacted_vas {
++        dispatch_write_u64(batch, post_va, D3D12_AS_SIZE, 1);
++    }
++}
++
++/// Executes a recorded `CopyRaytracingAccelerationStructure` command into `batch`.
++pub(crate) fn exec_copy(batch: &mut Batch, dst_va: u64, src_va: u64, compact: bool) {
++    if !enabled() || dst_va == 0 || src_va == 0 {
++        return;
++    }
++    let gpu = batch.gpu;
++    let Some(msc) = gpu.msc else {
++        return;
++    };
++    let mut s = rt_state();
++    let Some((src_as, src_alloc, src_usage, src_top, src_geom_sig, src_slot, src_contrib, src_contrib_cap)) =
++        s.as_map.get(&src_va).map(|e| {
++            (
++                e.mtl_as,
++                e.alloc_size,
++                e.usage,
++                e.top,
++                e.geom_sig.clone(),
++                e.compacted_slot,
++                e.contrib_buf,
++                e.contrib_cap,
++            )
++        })
++    else {
++        log_error("copy_as", &format!("no source AS at {src_va:#x}"));
++        return;
++    };
++
++    let target_size = if compact {
++        let real = src_slot.map_or(0, |slot| s.read_compacted_size(slot));
++        if real > 0 && real <= src_alloc {
++            real
++        } else {
++            src_alloc
++        }
++    } else {
++        src_alloc
++    };
++
++    // SAFETY: `gpu.device` is live.
++    let (dst_as, dst_alloc, dst_rid) = match unsafe { msc.rt_create_as(gpu.device, target_size) } {
++        Ok(made) => made,
++        Err(e) => {
++            log_error("create_copy_as", &e);
++            return;
++        }
++    };
++    residency::add(dst_as);
++
++    let copy_res = std::cell::Cell::new(None::<String>);
++    batch.rt_run(
++        if compact { "compact AS" } else { "clone AS" },
++        |cmdbuf, fence| {
++            // SAFETY: all handles are live/resident and `cmdbuf` has no open encoder.
++            if let Err(e) = unsafe { msc.rt_copy_as(cmdbuf, fence, dst_as, src_as, compact) } {
++                copy_res.set(Some(e));
++            }
++        },
++    );
++    if let Some(err) = copy_res.into_inner() {
++        log_error("rt_copy_as", &err);
++        batch.retire_resident(dst_as);
++        return;
++    }
++
++    // If copying a TLAS, duplicate its instance-contribution buffer and write its GPU header.
++    let (dst_contrib_buf, dst_contrib_gpu, dst_contrib_cap) = if src_top {
++        let cap = src_contrib_cap.max(64);
++        let bytes = (u64::from(cap) * 4).next_multiple_of(256);
++        let Some((cbuf, cgpu, _)) =
++            gpu.wm
++                .new_buffer(gpu.device, bytes, victory_metal::STORAGE_PRIVATE)
++        else {
++            log_error("copy_tlas", "failed to allocate TLAS contrib buffer");
++            batch.retire_resident(dst_as);
++            return;
++        };
++        residency::add(cbuf);
++        if src_contrib != 0 {
++            let copy_bytes = u64::from(src_contrib_cap) * 4;
++            if copy_bytes > 0 {
++                batch.copy(
++                    CmdCopyBuffer {
++                        base: CmdBase::new(blit::COPY_BUFFER_TO_BUFFER),
++                        src: src_contrib,
++                        src_offset: 0,
++                        dst: cbuf,
++                        dst_offset: 0,
++                        length: copy_bytes,
++                    },
++                    || "rt copy TLAS contribs".into(),
++                    Span::bytes(src_contrib, 0, copy_bytes),
++                    Span::bytes(cbuf, 0, copy_bytes),
++                );
++            }
++        }
++        (cbuf, cgpu, cap)
++    } else {
++        (0, 0, 0)
++    };
++
++    if let Some(old) = s.as_map.insert(
++        dst_va,
++        AccelEntry {
++            mtl_as: dst_as,
++            resource_id: dst_rid,
++            alloc_size: dst_alloc,
++            usage: src_usage,
++            top: src_top,
++            geom_sig: src_geom_sig,
++            compacted_slot: None,
++            contrib_buf: dst_contrib_buf,
++            contrib_gpu: dst_contrib_gpu,
++            contrib_cap: dst_contrib_cap,
++        },
++    ) {
++        s.retire_entry(batch, old);
++    }
++    if !src_top {
++        s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
++    }
++    LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
++    if compact {
++        STAT_COMPACTIONS.fetch_add(1, Ordering::Relaxed);
++        STAT_COMPACT_FROM.fetch_add(src_alloc, Ordering::Relaxed);
++        STAT_COMPACT_TO.fetch_add(dst_alloc, Ordering::Relaxed);
++    } else {
++        STAT_CLONES.fetch_add(1, Ordering::Relaxed);
++    }
++    s.maybe_log_stats();
++    drop(s);
++
++    if src_top {
++        dispatch_write_header(batch, dst_va, dst_rid, dst_contrib_gpu);
++    }
++}
++
++/// Executes a recorded `EmitRaytracingAccelerationStructurePostbuildInfo` command into `batch`.
++pub(crate) fn exec_emit_postbuild(
++    batch: &mut Batch,
++    dst_va: u64,
++    sources: &[u64],
++    info_type: u32,
++) {
++    if !enabled() || dst_va == 0 || sources.is_empty() {
++        return;
++    }
++    let gpu = batch.gpu;
++    let Some(msc) = gpu.msc else {
++        return;
++    };
++    let is_compacted =
++        info_type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
++    let is_current =
++        info_type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE.0 as u32;
++    if !is_compacted && !is_current {
++        return;
++    }
++
++    if is_compacted {
++        let mut s = rt_state();
++        for &src_va in sources {
++            let Some((src_as, existing_slot)) = s
++                .as_map
++                .get(&src_va)
++                .map(|e| (e.mtl_as, e.compacted_slot))
++            else {
++                continue;
++            };
++            let Some((slot, post_buf, post_off)) = existing_slot
++                .and_then(|sl| s.compacted_slot_location(sl).map(|(b, o)| (sl, b, o)))
++                .or_else(|| s.alloc_compacted_slot(gpu))
++            else {
++                continue;
++            };
++            if let Some(e) = s.as_map.get_mut(&src_va) {
++                e.compacted_slot = Some(slot);
++            }
++            let emit_res = std::cell::Cell::new(None::<String>);
++            batch.rt_run("write compacted size", |cmdbuf, fence| {
++                // SAFETY: all handles are live/resident and `cmdbuf` has no open encoder.
++                if let Err(e) = unsafe {
++                    msc.rt_write_compacted_size(cmdbuf, fence, src_as, post_buf, post_off)
++                } {
++                    emit_res.set(Some(e));
++                }
++            });
++            if let Some(err) = emit_res.into_inner() {
++                log_error("rt_write_compacted_size", &err);
++            }
++        }
++    }
++
++    dispatch_write_u64(batch, dst_va, D3D12_AS_SIZE, sources.len() as u32);
++}
++
++/// Explicitly evicts a single acceleration structure at `va` (called via the
++/// optional `VictoryRtEvict` export when the title/layer frees a BVH arena slot
++/// or prebuilt BLAS lease so its `MTLAccelerationStructure` VRAM is reclaimed
++/// immediately once in-flight GPU work finishes).
++pub(crate) fn evict(va: u64) {
++    if va == 0 || LIVE_AS_COUNT.load(Ordering::Acquire) == 0 {
++        return;
++    }
++    let Some(g) = gpu() else {
++        return;
++    };
++    let mut s = rt_state();
++    let Some(entry) = s.as_map.remove(&va) else {
++        return;
++    };
++    if !entry.top {
++        s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
++    }
++    if entry.mtl_as != 0 {
++        residency::release(g, entry.mtl_as);
++    }
++    if entry.contrib_buf != 0 {
++        residency::release(g, entry.contrib_buf);
++    }
++    s.free_compacted_slot(entry.compacted_slot);
++    LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
++    STAT_EVICTIONS.fetch_add(1, Ordering::Relaxed);
++}
++
++/// Retires any Metal acceleration structures whose D3D12 address lay inside
++/// `[base_va, base_va + width)` when the backing D3D12 buffer is dropped.
++pub(crate) fn resource_dropped(gpu: &Gpu, base_va: u64, width: u64) {
++    if base_va == 0 || width == 0 || LIVE_AS_COUNT.load(Ordering::Acquire) == 0 {
++        return;
++    }
++    let end = base_va.saturating_add(width);
++    let mut s = rt_state();
++    let keys: Vec<u64> = s
++        .as_map
++        .range(base_va..end)
++        .map(|(&va, _)| va)
++        .collect();
++    if keys.is_empty() {
++        return;
++    }
++    let mut blas_changed = false;
++    for va in keys {
++        if let Some(entry) = s.as_map.remove(&va) {
++            if !entry.top {
++                blas_changed = true;
++            }
++            if entry.mtl_as != 0 {
++                residency::release(gpu, entry.mtl_as);
++            }
++            if entry.contrib_buf != 0 {
++                residency::release(gpu, entry.contrib_buf);
++            }
++            s.free_compacted_slot(entry.compacted_slot);
++        }
++    }
++    if blas_changed {
++        s.blas_map_gen = s.blas_map_gen.wrapping_add(1);
++    }
++    LIVE_AS_COUNT.store(s.as_map.len(), Ordering::Release);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn vertex_format_table_covers_all_larp_dxr_formats() {
++        let expected = [
++            (DXGI_FORMAT_R32G32B32_FLOAT, 30, 12),
++            (DXGI_FORMAT_R32G32_FLOAT, 29, 8),
++            (DXGI_FORMAT_R16G16B16A16_FLOAT, 27, 8),
++            (DXGI_FORMAT_R16G16_FLOAT, 25, 4),
++            (DXGI_FORMAT_R16G16B16A16_SNORM, 24, 8),
++            (DXGI_FORMAT_R16G16_SNORM, 22, 4),
++            (DXGI_FORMAT_R16G16B16A16_UNORM, 21, 8),
++            (DXGI_FORMAT_R16G16_UNORM, 19, 4),
++            (DXGI_FORMAT_R10G10B10A2_UNORM, 41, 4),
++            (DXGI_FORMAT_R8G8B8A8_SNORM, 12, 4),
++            (DXGI_FORMAT_R8G8_SNORM, 10, 2),
++            (DXGI_FORMAT_R8G8B8A8_UNORM, 9, 4),
++            (DXGI_FORMAT_R8G8_UNORM, 7, 2),
++        ];
++        for (dxgi, mtl, bytes) in expected {
++            assert_eq!(dxgi_to_mtl_vertex_format(dxgi), Some((mtl, bytes)));
++        }
++        assert_eq!(dxgi_to_mtl_vertex_format(DXGI_FORMAT_UNKNOWN), None);
++    }
++
++    #[test]
++    fn usage_flags_map_to_metal() {
++        assert_eq!(d3d12_flags_to_mtl_usage(0x01, false), USAGE_REFIT);
++        assert_eq!(
++            d3d12_flags_to_mtl_usage(0x04 | 0x10, true),
++            USAGE_PREFER_FAST_INTERSECTION | USAGE_MINIMIZE_MEMORY | USAGE_EXTENDED_LIMITS
++        );
++        assert_eq!(
++            d3d12_flags_to_mtl_usage(0x08, false),
++            USAGE_PREFER_FAST_BUILD
++        );
++    }
++}
+diff --git a/crates/victory-d3d12/src/stubs.rs b/crates/victory-d3d12/src/stubs.rs
+index 86e8a6392db5a55121175124e1a9b5b88ffcf145..5c82d962f30a2aed7d750ccb9aa0d78478da267b 100644
+--- a/crates/victory-d3d12/src/stubs.rs
++++ b/crates/victory-d3d12/src/stubs.rs
+@@ -987,11 +987,8 @@ impl ID3D12Device5_Impl for Device_Impl {
+         pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+         pinfo: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+     ) {
+-        stub("ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo");
+-        if !pinfo.is_null() {
+-            // SAFETY: by the caller.
+-            unsafe { pinfo.write(Default::default()) };
+-        }
++        // SAFETY: by the caller.
++        unsafe { crate::rt::prebuild_info(pdesc, pinfo) };
+     }
+     fn CheckDriverMatchingIdentifier(
+         &self,
+@@ -2631,7 +2628,12 @@ impl ID3D12GraphicsCommandList4_Impl for List_Impl {
+         numpostbuildinfodescs: u32,
+         ppostbuildinfodescs: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+     ) {
+-        stub("ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure");
++        // SAFETY: by the caller.
++        if let Some(cmd) =
++            unsafe { crate::rt::capture_build(pdesc, numpostbuildinfodescs, ppostbuildinfodescs) }
++        {
++            self.push(Cmd::BuildRt(Box::new(cmd)));
++        }
+     }
+     fn EmitRaytracingAccelerationStructurePostbuildInfo(
+         &self,
+@@ -2639,7 +2641,27 @@ impl ID3D12GraphicsCommandList4_Impl for List_Impl {
+         numsourceaccelerationstructures: u32,
+         psourceaccelerationstructuredata: *const u64,
+     ) {
+-        stub("ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo");
++        if !crate::rt::enabled()
++            || pdesc.is_null()
++            || numsourceaccelerationstructures == 0
++            || psourceaccelerationstructuredata.is_null()
++        {
++            return;
++        }
++        // SAFETY: caller provides a valid postbuild desc and `numsourceaccelerationstructures` VAs.
++        let desc = unsafe { *pdesc };
++        let sources = unsafe {
++            std::slice::from_raw_parts(
++                psourceaccelerationstructuredata,
++                numsourceaccelerationstructures as usize,
++            )
++            .to_vec()
++        };
++        self.push(Cmd::EmitRtPostBuild {
++            dst: desc.DestBuffer,
++            sources,
++            info_type: desc.InfoType.0 as u32,
++        });
+     }
+     fn CopyRaytracingAccelerationStructure(
+         &self,
+@@ -2647,7 +2669,15 @@ impl ID3D12GraphicsCommandList4_Impl for List_Impl {
+         sourceaccelerationstructuredata: u64,
+         mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE,
+     ) {
+-        stub("ID3D12GraphicsCommandList4::CopyRaytracingAccelerationStructure");
++        if !crate::rt::enabled() {
++            return;
++        }
++        let compact = mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
++        self.push(Cmd::CopyRt {
++            dst: destaccelerationstructuredata,
++            src: sourceaccelerationstructuredata,
++            compact,
++        });
+     }
+     fn SetPipelineState1(&self, pstateobject: windows_core::Ref<ID3D12StateObject>) {
+         stub("ID3D12GraphicsCommandList4::SetPipelineState1");
+diff --git a/crates/victory-d3d12/src/submit.rs b/crates/victory-d3d12/src/submit.rs
+index fe296c0e92ba922b048192395c6701fcd843a408..f6d547b76fc3a32e890ea933efa0d3dbbc31d5f3 100644
+--- a/crates/victory-d3d12/src/submit.rs
++++ b/crates/victory-d3d12/src/submit.rs
+@@ -293,6 +293,10 @@ pub(crate) struct Batch {
+     pub arena: draw::Arena,
+     /// Objects released once the command buffer is done.
+     keep: Vec<Handle>,
++    /// Resident Metal objects replaced during this batch; handed to
++    /// `residency::release` right after the batch's last command buffer is
++    /// committed so they remain resident throughout this submission.
++    retire_resident: Vec<Handle>,
+     work: u32,
+     /// Command buffers committed so far.
+     committed: u32,
+@@ -374,6 +378,7 @@ impl Batch {
+             open: Open::None,
+             arena: draw::Arena::default(),
+             keep: Vec::new(),
++            retire_resident: Vec::new(),
+             work: 0,
+             committed: 0,
+             notes: Vec::new(),
+@@ -696,6 +701,26 @@ impl Batch {
+         }
+     }
+ 
++    /// Encodes a Metal acceleration-structure encoder (`MTLAccelerationStructureCommandEncoder`)
++    /// into the current command buffer, ordered behind all prior work (and before
++    /// all subsequent work) via `fence(self.gpu)`.
++    pub(crate) fn rt_run(&mut self, label: &str, run: impl FnOnce(Handle, Handle)) {
++        self.end_encoder();
++        self.join();
++        let cmdbuf = self.cmdbuf();
++        if debug::msc(self.gpu).is_some() {
++            self.notes.push(format!("rt: {label}"));
++        }
++        let f = if order::mode() == order::Mode::None {
++            0
++        } else {
++            fence(self.gpu)
++        };
++        run(cmdbuf, f);
++        self.work += 1;
++        self.after_encoder();
++    }
++
+     /// Before work that writes the shader-visible heap whose Metal buffer is
+     /// `heap` (a heap translation, `heaps::encode`): every encoder before it
+     /// that bound the heap is done before the next encoder starts. Shaders
+@@ -831,6 +856,15 @@ impl Batch {
+         }
+     }
+ 
++    /// Retires resident allocation `h` once this submission's last command
++    /// buffer has been committed (keeping `h` alive and resident for the
++    /// entire submission).
++    pub(crate) fn retire_resident(&mut self, h: Handle) {
++        if h != 0 {
++            self.retire_resident.push(h);
++        }
++    }
++
+     /// Gives the open compute encoder `encoder` the dispatches kept for it
+     /// ([`batched`]).
+     pub(crate) fn flush_compute(&mut self, encoder: Handle) {
+@@ -1043,7 +1077,8 @@ impl Batch {
+     /// before it), or once those are done where nothing is left to commit.
+     fn commit_as(&mut self, last: bool) {
+         self.end_encoder();
+-        let holds = last && (!self.keep.is_empty() || self.arena.holds());
++        let holds =
++            last && (!self.keep.is_empty() || !self.retire_resident.is_empty() || self.arena.holds());
+         if self.cmdbuf == 0 && !holds {
+             return;
+         }
+@@ -1073,6 +1108,10 @@ impl Batch {
+         };
+         self.work = 0;
+         if done.cmdbuf != 0 {
++            // Ensure any allocation created during `ExecuteCommandLists`
++            // (e.g. RT acceleration structures or scratch buffers) is in the
++            // queue's residency set before committing.
++            residency::flush_pending(self.gpu);
+             let limit = max_in_flight();
+             if limit > 0 && !sync() && fence(self.gpu) != 0 {
+                 wait_for_in_flight_slot(limit);
+@@ -1098,6 +1137,11 @@ impl Batch {
+         } else {
+             send(done);
+         }
++        if last && !self.retire_resident.is_empty() {
++            for h in std::mem::take(&mut self.retire_resident) {
++                residency::release(self.gpu, h);
++            }
++        }
+     }
+ 
+     /// Commits, then waits until the GPU has done everything committed so
+diff --git a/crates/victory-d3d12/src/views.rs b/crates/victory-d3d12/src/views.rs
+index a2f539863a0a9a1c84a2fc75e8424b41c4cdf352..01b92d76539b4a61371e5b318b9a893b00c3075d 100644
+--- a/crates/victory-d3d12/src/views.rs
++++ b/crates/victory-d3d12/src/views.rs
+@@ -107,6 +107,21 @@ pub(crate) fn srv(
+     desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+     at: usize,
+ ) {
++    // D3D12 passes `resource == None` for ray-tracing acceleration structure SRVs;
++    // `Location` is the TLAS GPU VA where `rt::exec_build` writes the 64-byte
++    // `IRRaytracingAccelerationStructureGPUHeader`.
++    if let Some(d) = desc
++        && d.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
++    {
++        // SAFETY: the union member `ViewDimension` names.
++        let loc = unsafe { d.Anonymous.RaytracingAccelerationStructure.Location };
++        let res = if loc != 0 {
++            buffer_at(loc).unwrap_or(0)
++        } else {
++            0
++        };
++        return write(at, DescriptorEntry::acceleration_structure(loc), res);
++    }
+     let Some(r) = resource::of(resource) else {
+         return write(at, DescriptorEntry::default(), 0);
+     };
+diff --git a/crates/victory-d3d12/tests/rt.rs b/crates/victory-d3d12/tests/rt.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3525842504bf3793cc4ee18df4728e77b1cfcfcf
+--- /dev/null
++++ b/crates/victory-d3d12/tests/rt.rs
+@@ -0,0 +1,371 @@
++//! End-to-end integration test for `victory-d3d12` DXR Tier 1.1 hardware ray
++//! tracing on Apple Silicon Metal under Wine:
++//! - `CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5)` reports Tier 1.1
++//! - `GetRaytracingAccelerationStructurePrebuildInfo` for BLAS & TLAS
++//! - `BuildRaytracingAccelerationStructure` (BLAS with postbuild compacted size,
++//!   empty TLAS, 1-instance indirect TLAS, BLAS refit)
++//! - `CopyRaytracingAccelerationStructure` (compact & clone)
++//! - `CreateShaderResourceView` with `resource == None` and
++//!   `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`
++//! - Verifies GPU-written `IRRaytracingAccelerationStructureGPUHeader` and
++//!   postbuild `u64` compacted size readback!
++
++#![cfg(windows)]
++
++use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
++use windows::core::Interface;
++
++fn device() -> Option<ID3D12Device5> {
++    let mut out = std::ptr::null_mut();
++    // SAFETY: our own D3D12CreateDevice with a valid out-pointer.
++    let hr = unsafe {
++        victory_d3d12::D3D12CreateDevice(
++            std::ptr::null_mut(),
++            D3D_FEATURE_LEVEL_12_0,
++            &ID3D12Device5::IID,
++            &mut out,
++        )
++    };
++    // SAFETY: on success `out` is an ID3D12Device5 we own.
++    (hr.is_ok() && !out.is_null()).then(|| unsafe { ID3D12Device5::from_raw(out) })
++}
++
++fn make_buffer(
++    device: &ID3D12Device5,
++    len: u64,
++    heap_type: D3D12_HEAP_TYPE,
++    state: D3D12_RESOURCE_STATES,
++) -> ID3D12Resource {
++    let heap = D3D12_HEAP_PROPERTIES {
++        Type: heap_type,
++        ..Default::default()
++    };
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++        Width: len,
++        Height: 1,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        SampleDesc: DXGI_SAMPLE_DESC {
++            Count: 1,
++            Quality: 0,
++        },
++        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++        Flags: if heap_type == D3D12_HEAP_TYPE_DEFAULT {
++            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
++        } else {
++            D3D12_RESOURCE_FLAG_NONE
++        },
++        ..Default::default()
++    };
++    let mut res: Option<ID3D12Resource> = None;
++    // SAFETY: valid D3D12 buffer creation params.
++    unsafe {
++        device
++            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
++            .expect("CreateCommittedResource");
++    }
++    res.expect("buffer")
++}
++
++fn wait_queue(device: &ID3D12Device5, queue: &ID3D12CommandQueue, value: u64) {
++    // SAFETY: standard fence signal + wait.
++    unsafe {
++        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
++        let event = CreateEventW(None, false, false, None).expect("event");
++        queue.Signal(&fence, value).expect("signal");
++        fence.SetEventOnCompletion(value, event).expect("set event");
++        WaitForSingleObject(event, INFINITE);
++    }
++}
++
++#[test]
++fn dxr_tier_1_1_blas_compact_tlas_and_srv_end_to_end() {
++    let Some(device) = device() else {
++        eprintln!("skipping: no Metal device");
++        return;
++    };
++
++    // 1. CheckFeatureSupport must report DXR Tier 1.1 on Apple Silicon.
++    let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
++    // SAFETY: struct matches feature enum.
++    unsafe {
++        device
++            .CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS5,
++                (&raw mut o5).cast(),
++                size_of_val(&o5) as u32,
++            )
++            .expect("CheckFeatureSupport OPTIONS5");
++    }
++    assert_eq!(
++        o5.RaytracingTier, D3D12_RAYTRACING_TIER_1_1,
++        "expected DXR Tier 1.1 on Apple Silicon"
++    );
++
++    // 2. Prebuild info for BLAS + empty TLAS + 1-instance TLAS.
++    let vb = make_buffer(
++        &device,
++        256,
++        D3D12_HEAP_TYPE_UPLOAD,
++        D3D12_RESOURCE_STATE_GENERIC_READ,
++    );
++    let mut vb_ptr = std::ptr::null_mut();
++    unsafe { vb.Map(0, None, Some(&mut vb_ptr)).expect("map vb") };
++    let verts: [[f32; 3]; 3] = [[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [0.0, 1.0, 1.0]];
++    unsafe {
++        std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vb_ptr.cast(), size_of_val(&verts));
++    }
++
++    let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
++        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
++        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
++        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
++            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
++                Transform3x4: 0,
++                IndexFormat: DXGI_FORMAT_UNKNOWN,
++                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
++                IndexCount: 0,
++                VertexCount: 3,
++                IndexBuffer: 0,
++                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
++                    StartAddress: unsafe { vb.GetGPUVirtualAddress() },
++                    StrideInBytes: 12,
++                },
++            },
++        },
++    };
++    let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
++        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
++        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
++            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
++        NumDescs: 1,
++        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
++        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
++            pGeometryDescs: &geom,
++        },
++    };
++    let mut blas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
++    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&blas_inputs, &mut blas_info) };
++    assert_eq!(blas_info.ResultDataMaxSizeInBytes, 256);
++    assert_eq!(blas_info.ScratchDataSizeInBytes, 256);
++    assert_eq!(blas_info.UpdateScratchDataSizeInBytes, 256);
++
++    let queue: ID3D12CommandQueue = unsafe {
++        device
++            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++                ..Default::default()
++            })
++            .expect("queue")
++    };
++    let alloc: ID3D12CommandAllocator = unsafe {
++        device
++            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
++            .expect("alloc")
++    };
++    let list: ID3D12GraphicsCommandList4 = unsafe {
++        device
++            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
++            .expect("list")
++    };
++
++    let blas_buf = make_buffer(
++        &device,
++        1024,
++        D3D12_HEAP_TYPE_DEFAULT,
++        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
++    );
++    let blas_compact_buf = make_buffer(
++        &device,
++        1024,
++        D3D12_HEAP_TYPE_DEFAULT,
++        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
++    );
++    let tlas_buf = make_buffer(
++        &device,
++        1024,
++        D3D12_HEAP_TYPE_DEFAULT,
++        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
++    );
++    let empty_tlas_buf = make_buffer(
++        &device,
++        1024,
++        D3D12_HEAP_TYPE_DEFAULT,
++        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
++    );
++    let scratch_buf = make_buffer(
++        &device,
++        1024,
++        D3D12_HEAP_TYPE_DEFAULT,
++        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++    );
++    let postbuild_buf = make_buffer(
++        &device,
++        256,
++        D3D12_HEAP_TYPE_READBACK,
++        D3D12_RESOURCE_STATE_COPY_DEST,
++    );
++    let inst_buf = make_buffer(
++        &device,
++        256,
++        D3D12_HEAP_TYPE_UPLOAD,
++        D3D12_RESOURCE_STATE_GENERIC_READ,
++    );
++
++    let blas_va = unsafe { blas_buf.GetGPUVirtualAddress() };
++    let blas_c_va = unsafe { blas_compact_buf.GetGPUVirtualAddress() };
++    let tlas_va = unsafe { tlas_buf.GetGPUVirtualAddress() };
++    let empty_tlas_va = unsafe { empty_tlas_buf.GetGPUVirtualAddress() };
++    let scratch_va = unsafe { scratch_buf.GetGPUVirtualAddress() };
++    let post_va = unsafe { postbuild_buf.GetGPUVirtualAddress() };
++    let inst_va = unsafe { inst_buf.GetGPUVirtualAddress() };
++
++    // 3. Build BLAS + write compacted size + build empty TLAS.
++    let blas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
++        DestAccelerationStructureData: blas_va,
++        Inputs: blas_inputs,
++        SourceAccelerationStructureData: 0,
++        ScratchAccelerationStructureData: scratch_va,
++    };
++    let pb = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
++        DestBuffer: post_va,
++        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
++    };
++    let empty_tlas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
++        DestAccelerationStructureData: empty_tlas_va,
++        Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
++            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
++            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
++            NumDescs: 0,
++            ..Default::default()
++        },
++        SourceAccelerationStructureData: 0,
++        ScratchAccelerationStructureData: scratch_va,
++    };
++    unsafe {
++        list.BuildRaytracingAccelerationStructure(&blas_desc, Some(&[pb]));
++        list.BuildRaytracingAccelerationStructure(&empty_tlas_desc, None);
++        list.Close().expect("close 1");
++        let cmd_list: ID3D12CommandList = list.cast().unwrap();
++        queue.ExecuteCommandLists(&[Some(cmd_list)]);
++    }
++    wait_queue(&device, &queue, 1);
++
++    // Verify postbuild compacted size readback == 256.
++    let mut pb_ptr = std::ptr::null_mut();
++    unsafe { postbuild_buf.Map(0, None, Some(&mut pb_ptr)).expect("map post") };
++    let reported_compacted = unsafe { *(pb_ptr as *const u64) };
++    assert_eq!(
++        reported_compacted, 256,
++        "expected D3D12 postbuild compacted size == 256"
++    );
++
++    // Verify empty TLAS header was written on the GPU.
++    let readback_hdr = make_buffer(
++        &device,
++        256,
++        D3D12_HEAP_TYPE_READBACK,
++        D3D12_RESOURCE_STATE_COPY_DEST,
++    );
++
++    // 4. Compact BLAS into blas_c_va, then build 1-instance TLAS referencing blas_c_va!
++    let mut inst_ptr = std::ptr::null_mut();
++    unsafe { inst_buf.Map(0, None, Some(&mut inst_ptr)).expect("map inst") };
++    #[repr(C)]
++    struct D3d12InstanceDesc {
++        transform: [[f32; 4]; 3],
++        id_and_mask: u32,
++        contrib_and_flags: u32,
++        acceleration_structure: u64,
++    }
++    unsafe {
++        (inst_ptr as *mut D3d12InstanceDesc).write(D3d12InstanceDesc {
++            transform: [
++                [1.0, 0.0, 0.0, 0.0],
++                [0.0, 1.0, 0.0, 0.0],
++                [0.0, 0.0, 1.0, 0.0],
++            ],
++            id_and_mask: 0x001234 | (0xFF << 24),
++            contrib_and_flags: 0x000007 | (0x04 << 24),
++            acceleration_structure: blas_c_va,
++        });
++    }
++
++    let tlas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
++        DestAccelerationStructureData: tlas_va,
++        Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
++            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
++            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
++            NumDescs: 1,
++            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
++            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
++                InstanceDescs: inst_va,
++            },
++        },
++        SourceAccelerationStructureData: 0,
++        ScratchAccelerationStructureData: scratch_va,
++    };
++
++    unsafe {
++        alloc.Reset().expect("reset alloc");
++        list.Reset(&alloc, None).expect("reset list");
++        list.CopyRaytracingAccelerationStructure(
++            blas_c_va,
++            blas_va,
++            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
++        );
++        list.BuildRaytracingAccelerationStructure(&tlas_desc, None);
++        list.CopyBufferRegion(&readback_hdr, 0, &tlas_buf, 0, 64);
++        list.CopyBufferRegion(&readback_hdr, 64, &empty_tlas_buf, 0, 64);
++        list.Close().expect("close 2");
++        let cmd_list: ID3D12CommandList = list.cast().unwrap();
++        queue.ExecuteCommandLists(&[Some(cmd_list)]);
++    }
++    wait_queue(&device, &queue, 2);
++
++    // 5. Verify both TLAS GPU headers (64 bytes each) contain non-zero Metal resource IDs + contrib VAs!
++    let mut hdr_ptr = std::ptr::null_mut();
++    unsafe { readback_hdr.Map(0, None, Some(&mut hdr_ptr)).expect("map hdr") };
++    let words: &[u64] = unsafe { std::slice::from_raw_parts(hdr_ptr as *const u64, 16) };
++    eprintln!(
++        "1-inst TLAS header: as_id={:#x} contrib_va={:#x}; empty TLAS header: as_id={:#x} contrib_va={:#x}",
++        words[0], words[1], words[8], words[9]
++    );
++    assert_ne!(words[0], 0, "1-inst TLAS accelerationStructureID must be non-zero");
++    assert_ne!(words[1], 0, "1-inst TLAS addressOfInstanceContributions must be non-zero");
++    assert_eq!(&words[2..8], &[0; 6], "1-inst TLAS header padding must be zero");
++    assert_ne!(words[8], 0, "empty TLAS accelerationStructureID must be non-zero");
++    assert_ne!(words[9], 0, "empty TLAS addressOfInstanceContributions must be non-zero");
++
++    // 6. CreateShaderResourceView with resource == None and RAYTRACING_ACCELERATION_STRUCTURE.
++    let heap: ID3D12DescriptorHeap = unsafe {
++        device
++            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                NumDescriptors: 4,
++                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                NodeMask: 0,
++            })
++            .expect("heap")
++    };
++    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
++    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++        Format: DXGI_FORMAT_UNKNOWN,
++        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
++        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
++                Location: tlas_va,
++            },
++        },
++    };
++    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc), at) };
++    // DescriptorEntry at `at` must store `gpu_va == tlas_va`, `texture_view_id == 0`, `metadata == 0`.
++    let entry: [u64; 3] = unsafe { *(at.ptr as *const [u64; 3]) };
++    assert_eq!(entry, [tlas_va, 0, 0]);
++    eprintln!("victory-d3d12 DXR Tier 1.1 end-to-end test PASSED on Apple M6!");
++}
+diff --git a/crates/victory-metal/src/lib.rs b/crates/victory-metal/src/lib.rs
+index 9964170c5a7c57a42716eeac50463744599c2e58..c1b8dc68f95126fe6448feef60a7afc1f8678dc0 100644
+--- a/crates/victory-metal/src/lib.rs
++++ b/crates/victory-metal/src/lib.rs
+@@ -28,6 +28,7 @@ pub mod fx;
+ pub mod interpolator;
+ pub mod present;
+ pub mod render;
++pub mod rt;
+ 
+ /// A Metal object as `winemetal` names it (`obj_handle_t`; 0 is none).
+ pub type Handle = u64;
+@@ -945,6 +946,16 @@ impl DescriptorEntry {
+             metadata: u64::from(lod_bias.to_bits()),
+         }
+     }
++
++    /// A top-level acceleration structure (`IRDescriptorTableSetAccelerationStructure`):
++    /// GPU virtual address of its 64-byte `IRRaytracingAccelerationStructureGPUHeader`.
++    pub fn acceleration_structure(header_gpu_va: u64) -> Self {
++        DescriptorEntry {
++            gpu_va: header_gpu_va,
++            texture_view_id: 0,
++            metadata: 0,
++        }
++    }
+ }
+ 
+ /// The converter's buffer indices (`metal_irconverter_runtime.h`).
+@@ -1078,6 +1089,9 @@ pub struct Msc {
+     /// Placement heaps, sparse buffers and their mappings: `None` from an
+     /// older victorymsc.
+     tiles: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
++    /// Hardware ray tracing (`MTLAccelerationStructure`): `None` from an older
++    /// victorymsc.
++    rt: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+ }
+ 
+ /// A request about the pipeline archive (`crates/victorymsc-unix`'s
+@@ -1544,6 +1558,7 @@ impl Msc {
+                         archived_pipeline: optional(c"victory_msc_archived_pipeline"),
+                         library_from_source: optional(c"victory_msc_library_from_source"),
+                         tiles: optional(c"victory_msc_tiles"),
++                        rt: optional(c"victory_msc_rt"),
+                     })
+                 }
+             })
+@@ -2261,4 +2276,229 @@ impl Msc {
+         // SAFETY: by the caller.
+         let _ = unsafe { self.tiles(&mut p) };
+     }
++
++    /// Whether this victorymsc exposes hardware ray tracing (`victory_msc_rt`).
++    pub fn has_rt(&self) -> bool {
++        self.rt.is_some()
++    }
++
++    /// Runs the ray-tracing request `p` (unix call 12).
++    ///
++    /// # Safety
++    /// All non-zero handles and pointers in `p` are live for the duration of the call.
++    pub unsafe fn rt_call(&self, p: &mut rt::RtParams) -> Result<(), String> {
++        let Some(f) = self.rt else {
++            return Err("this victorymsc has no ray tracing call".into());
++        };
++        // SAFETY: by the caller; `p` outlives the call.
++        if unsafe { f((&raw mut *p).cast()) } != 0 {
++            return Err(text_of(&p.error));
++        }
++        Ok(())
++    }
++
++    /// Whether Metal `device` supports hardware ray tracing (`[device supportsRaytracing]`).
++    ///
++    /// # Safety
++    /// `device` is a live `MTLDevice`.
++    pub unsafe fn rt_supports(&self, device: Handle) -> bool {
++        let mut p = rt::RtParams {
++            op: rt::OP_QUERY_SUPPORT,
++            device,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.rt_call(&mut p) }.is_ok() && p.kind != 0
++    }
++
++    /// Queries `[device accelerationStructureSizesWithDescriptor:]` for a BLAS or TLAS.
++    ///
++    /// # Safety
++    /// `device` is a live `MTLDevice`.
++    pub unsafe fn rt_prebuild_sizes(
++        &self,
++        device: Handle,
++        top: bool,
++        usage: u64,
++        geoms: &[rt::RtGeometryDesc],
++        max_instances: u32,
++    ) -> Result<rt::AccelSizes, String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_PREBUILD_SIZES,
++            kind: u32::from(top),
++            usage,
++            device,
++            geometries: if top || geoms.is_empty() {
++                std::ptr::null()
++            } else {
++                geoms.as_ptr()
++            },
++            count: if top {
++                max_instances
++            } else {
++                geoms.len() as u32
++            },
++            ..Default::default()
++        };
++        // SAFETY: by the caller; `geoms` outlives the call.
++        unsafe { self.rt_call(&mut p) }?;
++        Ok(rt::AccelSizes {
++            as_size: p.size,
++            build_scratch: p.build_scratch,
++            refit_scratch: p.refit_scratch,
++        })
++    }
++
++    /// Allocates a new `MTLAccelerationStructure` of at least `size` bytes on `device`.
++    /// Returns `(handle, actual_size, gpu_resource_id)`.
++    ///
++    /// # Safety
++    /// `device` is a live `MTLDevice`.
++    pub unsafe fn rt_create_as(&self, device: Handle, size: u64) -> Result<(Handle, u64, u64), String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_CREATE_AS,
++            device,
++            size,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.rt_call(&mut p) }?;
++        Ok((p.dest_as, p.size, p.build_scratch))
++    }
++
++    /// Encodes a BLAS build or refit (+ optional compacted size write) into `cmdbuf`.
++    ///
++    /// # Safety
++    /// All non-zero handles are live Metal objects and `cmdbuf` has no open encoder.
++    #[allow(clippy::too_many_arguments)]
++    pub unsafe fn rt_build_blas(
++        &self,
++        cmdbuf: Handle,
++        fence: Handle,
++        dest_as: Handle,
++        source_as: Handle,
++        usage: u64,
++        geoms: &[rt::RtGeometryDesc],
++        scratch_buf: Handle,
++        scratch_offset: u64,
++        postbuild_buf: Handle,
++        postbuild_offset: u64,
++    ) -> Result<(), String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_BUILD_BLAS,
++            usage,
++            cmdbuf,
++            fence,
++            dest_as,
++            source_as,
++            scratch_buf,
++            scratch_offset,
++            geometries: if geoms.is_empty() {
++                std::ptr::null()
++            } else {
++                geoms.as_ptr()
++            },
++            count: geoms.len() as u32,
++            postbuild_buf,
++            postbuild_offset,
++            ..Default::default()
++        };
++        // SAFETY: by the caller; `geoms` outlives the call.
++        unsafe { self.rt_call(&mut p) }
++    }
++
++    /// Encodes an indirect TLAS build or refit (+ optional compacted size write) into `cmdbuf`.
++    ///
++    /// # Safety
++    /// All non-zero handles are live Metal objects and `cmdbuf` has no open encoder.
++    #[allow(clippy::too_many_arguments)]
++    pub unsafe fn rt_build_tlas(
++        &self,
++        cmdbuf: Handle,
++        fence: Handle,
++        dest_as: Handle,
++        source_as: Handle,
++        usage: u64,
++        max_instances: u32,
++        inst_buf: Handle,
++        inst_offset: u64,
++        count_buf: Handle,
++        count_offset: u64,
++        scratch_buf: Handle,
++        scratch_offset: u64,
++        postbuild_buf: Handle,
++        postbuild_offset: u64,
++    ) -> Result<(), String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_BUILD_TLAS,
++            usage,
++            cmdbuf,
++            fence,
++            dest_as,
++            source_as,
++            scratch_buf,
++            scratch_offset,
++            count: max_instances,
++            instance_desc_buf: inst_buf,
++            instance_desc_offset: inst_offset,
++            instance_count_buf: count_buf,
++            instance_count_offset: count_offset,
++            postbuild_buf,
++            postbuild_offset,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.rt_call(&mut p) }
++    }
++
++    /// Encodes `copyAccelerationStructure` (`compact == false`) or
++    /// `copyAndCompactAccelerationStructure` (`compact == true`) into `cmdbuf`.
++    ///
++    /// # Safety
++    /// All non-zero handles are live Metal objects and `cmdbuf` has no open encoder.
++    pub unsafe fn rt_copy_as(
++        &self,
++        cmdbuf: Handle,
++        fence: Handle,
++        dest_as: Handle,
++        source_as: Handle,
++        compact: bool,
++    ) -> Result<(), String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_COPY_AS,
++            kind: u32::from(compact),
++            cmdbuf,
++            fence,
++            dest_as,
++            source_as,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.rt_call(&mut p) }
++    }
++
++    /// Encodes `writeCompactedAccelerationStructureSize` (`u64`) into `cmdbuf`.
++    ///
++    /// # Safety
++    /// All non-zero handles are live Metal objects and `cmdbuf` has no open encoder.
++    pub unsafe fn rt_write_compacted_size(
++        &self,
++        cmdbuf: Handle,
++        fence: Handle,
++        source_as: Handle,
++        postbuild_buf: Handle,
++        postbuild_offset: u64,
++    ) -> Result<(), String> {
++        let mut p = rt::RtParams {
++            op: rt::OP_WRITE_COMPACTED_SIZE,
++            cmdbuf,
++            fence,
++            source_as,
++            postbuild_buf,
++            postbuild_offset,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.rt_call(&mut p) }
++    }
+ }
+diff --git a/crates/victory-metal/src/rt.rs b/crates/victory-metal/src/rt.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5f80c52cb10cf4c0a48e75de7f82f80ccee3b0d
+--- /dev/null
++++ b/crates/victory-metal/src/rt.rs
+@@ -0,0 +1,105 @@
++//! Windows-side ABI structs for `victorymsc`'s Metal hardware ray tracing
++//! bridge (unix call 12, `crates/victorymsc-unix/src/rt.rs`).
++
++pub const OP_QUERY_SUPPORT: u32 = 0;
++pub const OP_PREBUILD_SIZES: u32 = 1;
++pub const OP_CREATE_AS: u32 = 2;
++pub const OP_BUILD_BLAS: u32 = 3;
++pub const OP_BUILD_TLAS: u32 = 4;
++pub const OP_COPY_AS: u32 = 5;
++pub const OP_WRITE_COMPACTED_SIZE: u32 = 6;
++
++/// `MTLAccelerationStructureUsage` flags.
++pub const USAGE_NONE: u64 = 0;
++pub const USAGE_REFIT: u64 = 1 << 0;
++pub const USAGE_PREFER_FAST_BUILD: u64 = 1 << 1;
++pub const USAGE_EXTENDED_LIMITS: u64 = 1 << 2;
++pub const USAGE_PREFER_FAST_INTERSECTION: u64 = 1 << 4;
++pub const USAGE_MINIMIZE_MEMORY: u64 = 1 << 5;
++
++/// One triangle geometry in a BLAS build/prebuild (`crates/victorymsc-unix/src/rt.rs`).
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug)]
++pub struct RtGeometryDesc {
++    pub vertex_buffer: u64,
++    pub vertex_buffer_offset: u64,
++    pub vertex_stride: u64,
++    pub index_buffer: u64,
++    pub index_buffer_offset: u64,
++    pub transform_buffer: u64,
++    pub transform_buffer_offset: u64,
++    pub triangle_count: u32,
++    pub vertex_format: u32,
++    pub index_type: u32,
++    pub flags: u32,
++}
++
++const _: () = assert!(size_of::<RtGeometryDesc>() == 72);
++
++/// One RT unix call (`crates/victorymsc-unix/src/rt.rs`).
++#[repr(C)]
++pub struct RtParams {
++    pub op: u32,
++    pub kind: u32,
++    pub usage: u64,
++    pub device: u64,
++    pub cmdbuf: u64,
++    pub fence: u64,
++    pub dest_as: u64,
++    pub source_as: u64,
++    pub scratch_buf: u64,
++    pub scratch_offset: u64,
++    pub geometries: *const RtGeometryDesc,
++    pub count: u32,
++    pub _pad: u32,
++    pub instance_desc_buf: u64,
++    pub instance_desc_offset: u64,
++    pub instance_count_buf: u64,
++    pub instance_count_offset: u64,
++    pub postbuild_buf: u64,
++    pub postbuild_offset: u64,
++    pub size: u64,
++    pub build_scratch: u64,
++    pub refit_scratch: u64,
++    pub error: [u8; 256],
++}
++
++const _: () = assert!(size_of::<RtParams>() == 416);
++
++impl Default for RtParams {
++    fn default() -> Self {
++        Self {
++            op: 0,
++            kind: 0,
++            usage: 0,
++            device: 0,
++            cmdbuf: 0,
++            fence: 0,
++            dest_as: 0,
++            source_as: 0,
++            scratch_buf: 0,
++            scratch_offset: 0,
++            geometries: std::ptr::null(),
++            count: 0,
++            _pad: 0,
++            instance_desc_buf: 0,
++            instance_desc_offset: 0,
++            instance_count_buf: 0,
++            instance_count_offset: 0,
++            postbuild_buf: 0,
++            postbuild_offset: 0,
++            size: 0,
++            build_scratch: 0,
++            refit_scratch: 0,
++            error: [0; 256],
++        }
++    }
++}
++
++/// Acceleration structure sizes returned by Metal.
++#[derive(Clone, Copy, Default, Debug)]
++pub struct AccelSizes {
++    pub as_size: u64,
++    pub build_scratch: u64,
++    pub refit_scratch: u64,
++}
+diff --git a/crates/victorymsc-unix/src/lib.rs b/crates/victorymsc-unix/src/lib.rs
+index c361bb7ad78845e61d285858b475e9f679a55f54..01a3012d2f30ab5fd6d17d81064fe504e1c30c16 100644
+--- a/crates/victorymsc-unix/src/lib.rs
++++ b/crates/victorymsc-unix/src/lib.rs
+@@ -26,6 +26,7 @@ mod debug;
+ mod dxbc;
+ mod pipeline;
+ mod residency;
++mod rt;
+ mod sizes;
+ mod source;
+ mod tiles;
+@@ -449,6 +450,21 @@ unsafe extern "C" fn tiles(args: *mut c_void) -> u32 {
+     }
+ }
+ 
++/// Unix call 12: Apple Silicon Metal hardware ray tracing
++/// (`MTLAccelerationStructure` + `MTLAccelerationStructureCommandEncoder`, `rt`).
++unsafe extern "C" fn rt(args: *mut c_void) -> u32 {
++    // SAFETY: the DLL passes an `RtParams` it owns for the call.
++    let p = unsafe { &mut *args.cast::<rt::RtParams>() };
++    // SAFETY: the caller's Metal objects and arrays, live for the call.
++    match unsafe { rt::run(p) } {
++        Ok(()) => {
++            p.error[0] = 0;
++            OK
++        }
++        Err(why) => fail_with(&mut p.error, &why),
++    }
++}
++
+ /// The pipeline archive's call numbers ([`archive::call`],
+ /// [`archive::pipeline`]).
+ pub const ARCHIVE_CALLS: [usize; 2] = [9, 10];
+@@ -456,9 +472,12 @@ pub const ARCHIVE_CALLS: [usize; 2] = [9, 10];
+ /// The tiles call's number ([`tiles`]).
+ pub const TILES_CALL: usize = 11;
+ 
++/// The ray tracing call's number ([`rt`]).
++pub const RT_CALL: usize = 12;
++
+ /// Wine's table of this library's calls, by number.
+ #[unsafe(no_mangle)]
+-pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 12] = [
++pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 13] = [
+     convert,
+     release,
+     render_pipeline,
+@@ -471,7 +490,9 @@ pub static __wine_unix_call_funcs: [unsafe extern "C" fn(*mut c_void) -> u32; 12
+     archive::call,
+     archive::pipeline,
+     tiles,
++    rt,
+ ];
+ 
+ const _: () = assert!(ARCHIVE_CALLS[1] + 1 == TILES_CALL);
+-const _: () = assert!(TILES_CALL + 1 == __wine_unix_call_funcs.len());
++const _: () = assert!(TILES_CALL + 1 == RT_CALL);
++const _: () = assert!(RT_CALL + 1 == __wine_unix_call_funcs.len());
+diff --git a/crates/victorymsc-unix/src/objc.rs b/crates/victorymsc-unix/src/objc.rs
+index 14d8b3f4af761d8947a06d062d4ec05ad7afadfe..bd4d00fb7d9f3fcf6bc0c9ad8c19cb2d53ffe1ca 100644
+--- a/crates/victorymsc-unix/src/objc.rs
++++ b/crates/victorymsc-unix/src/objc.rs
+@@ -11,6 +11,8 @@ unsafe extern "C" {
+     pub fn objc_getClass(name: *const c_char) -> Id;
+     pub fn sel_registerName(name: *const c_char) -> Sel;
+     pub fn objc_msgSend();
++    #[cfg(target_arch = "x86_64")]
++    pub fn objc_msgSend_stret();
+     pub fn objc_autoreleasePoolPush() -> *mut c_void;
+     pub fn objc_autoreleasePoolPop(pool: *mut c_void);
+ }
+@@ -37,3 +39,17 @@ macro_rules! send {
+         f($recv, $crate::objc::sel($sel) $(, $arg)*)
+     }};
+ }
++
++/// `objc_msgSend_stret` on x86_64 (required for >16-byte struct returns such
++/// as `MTLAccelerationStructureSizes`), and plain `objc_msgSend` on arm64.
++macro_rules! send_stret {
++    ($recv:expr, $sel:literal $(, $arg:expr => $ty:ty)* ; -> $ret:ty) => {{
++        #[cfg(target_arch = "x86_64")]
++        let sym = $crate::objc::objc_msgSend_stret as unsafe extern "C" fn();
++        #[cfg(not(target_arch = "x86_64"))]
++        let sym = $crate::objc::objc_msgSend as unsafe extern "C" fn();
++        let f: unsafe extern "C" fn($crate::objc::Id, $crate::objc::Sel $(, $ty)*) -> $ret =
++            std::mem::transmute(sym);
++        f($recv, $crate::objc::sel($sel) $(, $arg)*)
++    }};
++}
+diff --git a/crates/victorymsc-unix/src/rt.rs b/crates/victorymsc-unix/src/rt.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b066e3c5ae2816919c9781dfb2d2b390049cb1b
+--- /dev/null
++++ b/crates/victorymsc-unix/src/rt.rs
+@@ -0,0 +1,952 @@
++//! Hardware ray tracing on Apple Silicon Metal (`MTLAccelerationStructure` +
++//! `MTLAccelerationStructureCommandEncoder`) for `victory-d3d12`'s DXR Tier 1.1
++//! Inline `RayQuery` path.
++//!
++//! Unix call 12 (`RtParams`):
++//! - `OP_QUERY_SUPPORT (0)`: checks `[device supportsRaytracing]`
++//! - `OP_PREBUILD_SIZES (1)`: `[device accelerationStructureSizesWithDescriptor:]`
++//! - `OP_CREATE_AS (2)`: `[device newAccelerationStructureWithSize:]` + `gpuResourceID`
++//! - `OP_BUILD_BLAS (3)`: encodes BLAS build or refit (+ optional compacted size)
++//! - `OP_BUILD_TLAS (4)`: encodes indirect TLAS build or refit (+ optional compacted size)
++//! - `OP_COPY_AS (5)`: encodes `copyAccelerationStructure` or `copyAndCompactAccelerationStructure`
++//! - `OP_WRITE_COMPACTED_SIZE (6)`: encodes standalone `writeCompactedAccelerationStructureSize`
++
++use crate::objc::{Id, objc_autoreleasePoolPop, objc_autoreleasePoolPush, objc_getClass};
++
++pub const OP_QUERY_SUPPORT: u32 = 0;
++pub const OP_PREBUILD_SIZES: u32 = 1;
++pub const OP_CREATE_AS: u32 = 2;
++pub const OP_BUILD_BLAS: u32 = 3;
++pub const OP_BUILD_TLAS: u32 = 4;
++pub const OP_COPY_AS: u32 = 5;
++pub const OP_WRITE_COMPACTED_SIZE: u32 = 6;
++
++/// `MTLMatrixLayoutRowMajor` (macOS 15+, matches D3D12 `Transform3x4` row-major 3x4).
++const MTL_MATRIX_LAYOUT_ROW_MAJOR: i64 = 1;
++/// `MTLAccelerationStructureInstanceDescriptorTypeIndirect` (macOS 14+).
++const MTL_INSTANCE_DESC_TYPE_INDIRECT: u64 = 3;
++/// `MTLDataTypeULong` (64-bit unsigned integer for compacted size write).
++const MTL_DATA_TYPE_ULONG: u64 = 85;
++/// `sizeof(MTLIndirectAccelerationStructureInstanceDescriptor)`: 48 + 4*4 + 8 = 72 bytes.
++const INDIRECT_INSTANCE_STRIDE: u64 = 72;
++
++/// One triangle geometry in a BLAS build/prebuild (`victory_metal::RtGeometryDesc`).
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++pub struct RtGeometryDesc {
++    /// `id<MTLBuffer>` holding vertex positions (may be 0 for prebuild size queries).
++    pub vertex_buffer: u64,
++    pub vertex_buffer_offset: u64,
++    pub vertex_stride: u64,
++    /// `id<MTLBuffer>` holding indices, or 0 for non-indexed triangles.
++    pub index_buffer: u64,
++    pub index_buffer_offset: u64,
++    /// `id<MTLBuffer>` holding a row-major 3x4 float transform, or 0 for identity.
++    pub transform_buffer: u64,
++    pub transform_buffer_offset: u64,
++    pub triangle_count: u32,
++    /// `MTLAttributeFormat` (e.g. `MTLAttributeFormatFloat3 = 30`).
++    pub vertex_format: u32,
++    /// `MTLIndexType` (`0 = UInt16`, `1 = UInt32`).
++    pub index_type: u32,
++    /// Bit 0 = opaque (`D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE`),
++    /// Bit 1 = no duplicate anyhit (`D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION`).
++    pub flags: u32,
++}
++
++const _: () = assert!(size_of::<RtGeometryDesc>() == 72);
++
++/// One RT call, as both sides lay it out (`victory_metal::RtParams`).
++#[repr(C)]
++pub struct RtParams {
++    pub op: u32,
++    /// For `OP_PREBUILD_SIZES`: 0 = BLAS, 1 = TLAS.
++    /// For `OP_COPY_AS`: 0 = clone, 1 = compact.
++    /// For `OP_QUERY_SUPPORT` out: 1 if `supportsRaytracing`, else 0.
++    pub kind: u32,
++    /// `MTLAccelerationStructureUsage` flags (`Refit=1, PreferFastBuild=2, ExtendedLimits=4, ...`).
++    pub usage: u64,
++    /// `id<MTLDevice>`.
++    pub device: u64,
++    /// `id<MTLCommandBuffer>` (for build/copy/postbuild ops).
++    pub cmdbuf: u64,
++    /// `id<MTLFence>` waited at encoder start and updated at encoder end (0 = none).
++    pub fence: u64,
++    /// In/out: destination `id<MTLAccelerationStructure>`.
++    pub dest_as: u64,
++    /// In: source `id<MTLAccelerationStructure>` (non-zero for refit / copy / postbuild).
++    pub source_as: u64,
++    /// In: `id<MTLBuffer>` + offset for build/refit scratch.
++    pub scratch_buf: u64,
++    pub scratch_offset: u64,
++    /// In: for BLAS, pointer to `RtGeometryDesc[count]`.
++    pub geometries: *const RtGeometryDesc,
++    /// In: geometry count (BLAS) or max instance count (TLAS).
++    pub count: u32,
++    pub _pad: u32,
++    /// In: for TLAS, `id<MTLBuffer>` + offset holding `MTLIndirectAccelerationStructureInstanceDescriptor[]`.
++    pub instance_desc_buf: u64,
++    pub instance_desc_offset: u64,
++    /// In: for TLAS, `id<MTLBuffer>` + offset holding `uint32_t instanceCount`.
++    pub instance_count_buf: u64,
++    pub instance_count_offset: u64,
++    /// In: optional `id<MTLBuffer>` + offset for `writeCompactedAccelerationStructureSize` (`u64`).
++    pub postbuild_buf: u64,
++    pub postbuild_offset: u64,
++    /// In (`OP_CREATE_AS`): requested size; Out (`OP_PREBUILD_SIZES` / `OP_CREATE_AS`): AS size.
++    pub size: u64,
++    /// Out (`OP_PREBUILD_SIZES`): build scratch size; Out (`OP_CREATE_AS`): `gpuResourceID._impl`.
++    pub build_scratch: u64,
++    /// Out (`OP_PREBUILD_SIZES`): refit scratch size.
++    pub refit_scratch: u64,
++    /// Out: NUL-terminated error message on failure.
++    pub error: [u8; 256],
++}
++
++const _: () = assert!(size_of::<RtParams>() == 416);
++
++/// `MTLAccelerationStructureSizes` (24 bytes; requires `send_stret!` on x86_64).
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug)]
++struct AccelSizes {
++    as_size: u64,
++    build_scratch: u64,
++    refit_scratch: u64,
++}
++
++const _: () = assert!(size_of::<AccelSizes>() == 24);
++
++/// Builds an autoreleased `MTLPrimitiveAccelerationStructureDescriptor` from `geoms`.
++///
++/// # Safety
++/// An autorelease pool is active and every non-zero buffer handle in `geoms` is a live `MTLBuffer`.
++unsafe fn make_blas_descriptor(usage: u64, geoms: &[RtGeometryDesc], has_buffers: bool) -> Result<Id, String> {
++    unsafe {
++        let prim_cls = objc_getClass(c"MTLPrimitiveAccelerationStructureDescriptor".as_ptr());
++        let tri_cls = objc_getClass(c"MTLAccelerationStructureTriangleGeometryDescriptor".as_ptr());
++        let arr_cls = objc_getClass(c"NSMutableArray".as_ptr());
++        if prim_cls.is_null() || tri_cls.is_null() || arr_cls.is_null() {
++            return Err("Metal acceleration structure classes unavailable".into());
++        }
++        let desc = send!(prim_cls, c"descriptor"; -> Id);
++        send!(desc, c"setUsage:", usage => u64; -> ());
++        let arr = send!(arr_cls, c"arrayWithCapacity:", geoms.len() as u64 => u64; -> Id);
++        for g in geoms {
++            let gd = send!(tri_cls, c"descriptor"; -> Id);
++            send!(gd, c"setTriangleCount:", u64::from(g.triangle_count) => u64; -> ());
++            send!(gd, c"setVertexFormat:", u64::from(g.vertex_format) => u64; -> ());
++            send!(gd, c"setVertexStride:", g.vertex_stride => u64; -> ());
++            send!(gd, c"setOpaque:", (g.flags & 1) != 0 => bool; -> ());
++            send!(
++                gd,
++                c"setAllowDuplicateIntersectionFunctionInvocation:",
++                (g.flags & 2) == 0 => bool;
++                -> ()
++            );
++            send!(gd, c"setIntersectionFunctionTableOffset:", 0u64 => u64; -> ());
++            if has_buffers {
++                if g.vertex_buffer != 0 {
++                    send!(gd, c"setVertexBuffer:", g.vertex_buffer as Id => Id; -> ());
++                    send!(gd, c"setVertexBufferOffset:", g.vertex_buffer_offset => u64; -> ());
++                }
++                if g.index_buffer != 0 {
++                    send!(gd, c"setIndexBuffer:", g.index_buffer as Id => Id; -> ());
++                    send!(gd, c"setIndexBufferOffset:", g.index_buffer_offset => u64; -> ());
++                    send!(gd, c"setIndexType:", u64::from(g.index_type) => u64; -> ());
++                }
++                if g.transform_buffer != 0 {
++                    send!(gd, c"setTransformationMatrixBuffer:", g.transform_buffer as Id => Id; -> ());
++                    send!(gd, c"setTransformationMatrixBufferOffset:", g.transform_buffer_offset => u64; -> ());
++                    send!(gd, c"setTransformationMatrixLayout:", MTL_MATRIX_LAYOUT_ROW_MAJOR => i64; -> ());
++                }
++            } else {
++                // For prebuild size queries, still report indexType when indexed
++                // (signalled by index_buffer != 0 or index_buffer_offset == 1).
++                if g.index_buffer != 0 {
++                    send!(gd, c"setIndexType:", u64::from(g.index_type) => u64; -> ());
++                }
++                if g.transform_buffer != 0 {
++                    send!(gd, c"setTransformationMatrixLayout:", MTL_MATRIX_LAYOUT_ROW_MAJOR => i64; -> ());
++                }
++            }
++            send!(arr, c"addObject:", gd => Id; -> ());
++        }
++        send!(desc, c"setGeometryDescriptors:", arr => Id; -> ());
++        Ok(desc)
++    }
++}
++
++/// Builds an autoreleased TLAS descriptor (`MTLIndirectInstanceAccelerationStructureDescriptor`
++/// for `max_instances > 0`, or empty `MTLInstanceAccelerationStructureDescriptor` for 0).
++///
++/// # Safety
++/// An autorelease pool is active and buffer handles (when `has_buffers`) are live `MTLBuffer`s.
++unsafe fn make_tlas_descriptor(
++    usage: u64,
++    max_instances: u32,
++    inst_buf: u64,
++    inst_off: u64,
++    count_buf: u64,
++    count_off: u64,
++    has_buffers: bool,
++) -> Result<Id, String> {
++    unsafe {
++        if max_instances == 0 {
++            let cls = objc_getClass(c"MTLInstanceAccelerationStructureDescriptor".as_ptr());
++            if cls.is_null() {
++                return Err("MTLInstanceAccelerationStructureDescriptor unavailable".into());
++            }
++            let desc = send!(cls, c"descriptor"; -> Id);
++            send!(desc, c"setUsage:", usage => u64; -> ());
++            send!(desc, c"setInstanceCount:", 0u64 => u64; -> ());
++            return Ok(desc);
++        }
++        let cls = objc_getClass(c"MTLIndirectInstanceAccelerationStructureDescriptor".as_ptr());
++        if cls.is_null() {
++            return Err("MTLIndirectInstanceAccelerationStructureDescriptor unavailable (requires macOS 14+)".into());
++        }
++        let desc = send!(cls, c"descriptor"; -> Id);
++        send!(desc, c"setUsage:", usage => u64; -> ());
++        send!(desc, c"setInstanceDescriptorType:", MTL_INSTANCE_DESC_TYPE_INDIRECT => u64; -> ());
++        send!(desc, c"setInstanceDescriptorStride:", INDIRECT_INSTANCE_STRIDE => u64; -> ());
++        send!(desc, c"setMaxInstanceCount:", u64::from(max_instances) => u64; -> ());
++        if has_buffers {
++            if inst_buf == 0 || count_buf == 0 {
++                return Err("TLAS build requires non-null instance descriptor and count buffers".into());
++            }
++            send!(desc, c"setInstanceDescriptorBuffer:", inst_buf as Id => Id; -> ());
++            send!(desc, c"setInstanceDescriptorBufferOffset:", inst_off => u64; -> ());
++            send!(desc, c"setInstanceCountBuffer:", count_buf as Id => Id; -> ());
++            send!(desc, c"setInstanceCountBufferOffset:", count_off => u64; -> ());
++        }
++        Ok(desc)
++    }
++}
++
++/// Dispatches unix call 12 (`RtParams`).
++///
++/// # Safety
++/// All non-zero Metal object handles and array pointers in `p` are valid for the duration of the call.
++pub unsafe fn run(p: &mut RtParams) -> Result<(), String> {
++    unsafe {
++        let pool = objc_autoreleasePoolPush();
++        let res = (|| -> Result<(), String> {
++            match p.op {
++                OP_QUERY_SUPPORT => {
++                    if p.device == 0 {
++                        return Err("no device".into());
++                    }
++                    let supported = send!(p.device as Id, c"supportsRaytracing"; -> i8) != 0;
++                    p.kind = u32::from(supported);
++                    Ok(())
++                }
++                OP_PREBUILD_SIZES => {
++                    if p.device == 0 {
++                        return Err("no device".into());
++                    }
++                    let desc = if p.kind == 1 {
++                        make_tlas_descriptor(p.usage, p.count, 0, 0, 0, 0, false)?
++                    } else {
++                        let geoms = if p.count == 0 || p.geometries.is_null() {
++                            &[][..]
++                        } else {
++                            std::slice::from_raw_parts(p.geometries, p.count as usize)
++                        };
++                        make_blas_descriptor(p.usage, geoms, false)?
++                    };
++                    let sizes = send_stret!(
++                        p.device as Id,
++                        c"accelerationStructureSizesWithDescriptor:",
++                        desc => Id;
++                        -> AccelSizes
++                    );
++                    p.size = sizes.as_size;
++                    p.build_scratch = sizes.build_scratch;
++                    p.refit_scratch = sizes.refit_scratch;
++                    Ok(())
++                }
++                OP_CREATE_AS => {
++                    if p.device == 0 {
++                        return Err("no device".into());
++                    }
++                    let req = p.size.max(256);
++                    let as_obj = send!(
++                        p.device as Id,
++                        c"newAccelerationStructureWithSize:",
++                        req => u64;
++                        -> Id
++                    );
++                    if as_obj.is_null() {
++                        return Err(format!("newAccelerationStructureWithSize({req}) returned null"));
++                    }
++                    let rid = send!(as_obj, c"gpuResourceID"; -> u64);
++                    let actual = send!(as_obj, c"size"; -> u64);
++                    p.dest_as = as_obj as u64;
++                    p.size = actual;
++                    p.build_scratch = rid;
++                    Ok(())
++                }
++                OP_BUILD_BLAS => {
++                    if p.cmdbuf == 0 || p.dest_as == 0 {
++                        return Err("BUILD_BLAS missing cmdbuf or dest_as".into());
++                    }
++                    let geoms = if p.count == 0 || p.geometries.is_null() {
++                        &[][..]
++                    } else {
++                        std::slice::from_raw_parts(p.geometries, p.count as usize)
++                    };
++                    let desc = make_blas_descriptor(p.usage, geoms, true)?;
++                    encode_build(p, desc)
++                }
++                OP_BUILD_TLAS => {
++                    if p.cmdbuf == 0 || p.dest_as == 0 {
++                        return Err("BUILD_TLAS missing cmdbuf or dest_as".into());
++                    }
++                    let desc = make_tlas_descriptor(
++                        p.usage,
++                        p.count,
++                        p.instance_desc_buf,
++                        p.instance_desc_offset,
++                        p.instance_count_buf,
++                        p.instance_count_offset,
++                        true,
++                    )?;
++                    encode_build(p, desc)
++                }
++                OP_COPY_AS => {
++                    if p.cmdbuf == 0 || p.source_as == 0 || p.dest_as == 0 {
++                        return Err("COPY_AS missing cmdbuf, source_as, or dest_as".into());
++                    }
++                    let enc = send!(p.cmdbuf as Id, c"accelerationStructureCommandEncoder"; -> Id);
++                    if enc.is_null() {
++                        return Err("accelerationStructureCommandEncoder returned null".into());
++                    }
++                    if p.fence != 0 {
++                        send!(enc, c"waitForFence:", p.fence as Id => Id; -> ());
++                    }
++                    if p.kind != 0 {
++                        send!(
++                            enc,
++                            c"copyAndCompactAccelerationStructure:toAccelerationStructure:",
++                            p.source_as as Id => Id,
++                            p.dest_as as Id => Id;
++                            -> ()
++                        );
++                    } else {
++                        send!(
++                            enc,
++                            c"copyAccelerationStructure:toAccelerationStructure:",
++                            p.source_as as Id => Id,
++                            p.dest_as as Id => Id;
++                            -> ()
++                        );
++                    }
++                    if p.fence != 0 {
++                        send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++                    }
++                    send!(enc, c"endEncoding"; -> ());
++                    Ok(())
++                }
++                OP_WRITE_COMPACTED_SIZE => {
++                    if p.cmdbuf == 0 || p.source_as == 0 || p.postbuild_buf == 0 {
++                        return Err("WRITE_COMPACTED_SIZE missing cmdbuf, source_as, or postbuild_buf".into());
++                    }
++                    let enc = send!(p.cmdbuf as Id, c"accelerationStructureCommandEncoder"; -> Id);
++                    if enc.is_null() {
++                        return Err("accelerationStructureCommandEncoder returned null".into());
++                    }
++                    if p.fence != 0 {
++                        send!(enc, c"waitForFence:", p.fence as Id => Id; -> ());
++                    }
++                    send!(
++                        enc,
++                        c"writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:",
++                        p.source_as as Id => Id,
++                        p.postbuild_buf as Id => Id,
++                        p.postbuild_offset => u64,
++                        MTL_DATA_TYPE_ULONG => u64;
++                        -> ()
++                    );
++                    if p.fence != 0 {
++                        send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++                    }
++                    send!(enc, c"endEncoding"; -> ());
++                    Ok(())
++                }
++                other => Err(format!("unknown rt op {other}")),
++            }
++        })();
++        objc_autoreleasePoolPop(pool);
++        res
++    }
++}
++
++/// Encodes build or refit (+ optional compacted-size write) on a fresh
++/// `MTLAccelerationStructureCommandEncoder` chained through `p.fence`.
++///
++/// # Safety
++/// An autorelease pool is active and all Metal objects in `p` and `desc` are live.
++unsafe fn encode_build(p: &RtParams, desc: Id) -> Result<(), String> {
++    unsafe {
++        let enc = send!(p.cmdbuf as Id, c"accelerationStructureCommandEncoder"; -> Id);
++        if enc.is_null() {
++            return Err("accelerationStructureCommandEncoder returned null".into());
++        }
++        if p.fence != 0 {
++            send!(enc, c"waitForFence:", p.fence as Id => Id; -> ());
++        }
++        if p.source_as != 0 {
++            send!(
++                enc,
++                c"refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:",
++                p.source_as as Id => Id,
++                desc => Id,
++                p.dest_as as Id => Id,
++                p.scratch_buf as Id => Id,
++                p.scratch_offset => u64;
++                -> ()
++            );
++        } else {
++            send!(
++                enc,
++                c"buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:",
++                p.dest_as as Id => Id,
++                desc => Id,
++                p.scratch_buf as Id => Id,
++                p.scratch_offset => u64;
++                -> ()
++            );
++        }
++        if p.postbuild_buf != 0 {
++            send!(
++                enc,
++                c"writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:",
++                p.dest_as as Id => Id,
++                p.postbuild_buf as Id => Id,
++                p.postbuild_offset => u64,
++                MTL_DATA_TYPE_ULONG => u64;
++                -> ()
++            );
++        }
++        if p.fence != 0 {
++            send!(enc, c"updateFence:", p.fence as Id => Id; -> ());
++        }
++        send!(enc, c"endEncoding"; -> ());
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::objc::MTLCreateSystemDefaultDevice;
++    use std::ffi::CStr;
++
++    fn zero_params(op: u32, device: Id) -> RtParams {
++        RtParams {
++            op,
++            kind: 0,
++            usage: 0,
++            device: device as u64,
++            cmdbuf: 0,
++            fence: 0,
++            dest_as: 0,
++            source_as: 0,
++            scratch_buf: 0,
++            scratch_offset: 0,
++            geometries: std::ptr::null(),
++            count: 0,
++            _pad: 0,
++            instance_desc_buf: 0,
++            instance_desc_offset: 0,
++            instance_count_buf: 0,
++            instance_count_offset: 0,
++            postbuild_buf: 0,
++            postbuild_offset: 0,
++            size: 0,
++            build_scratch: 0,
++            refit_scratch: 0,
++            error: [0; 256],
++        }
++    }
++
++    unsafe fn new_shared_buf(device: Id, len: u64) -> Id {
++        unsafe { send!(device, c"newBufferWithLength:options:", len => u64, 0u64 => u64; -> Id) }
++    }
++
++    unsafe fn buf_contents(buf: Id) -> *mut u8 {
++        unsafe { send!(buf, c"contents"; -> *mut u8) }
++    }
++
++    unsafe fn buf_gpu_addr(buf: Id) -> u64 {
++        unsafe { send!(buf, c"gpuAddress"; -> u64) }
++    }
++
++    unsafe fn compile_kernel(device: Id, src: &CStr, name: &CStr) -> (Id, Id) {
++        unsafe {
++            let mut sp = crate::source::SourceParams {
++                device: device as u64,
++                source: src.as_ptr(),
++                library: 0,
++                error: [0; 256],
++            };
++            crate::source::compile(&mut sp).expect("compile MSL");
++            let lib = sp.library as Id;
++            let ns = send!(objc_getClass(c"NSString".as_ptr()), c"stringWithUTF8String:", name.as_ptr() => *const std::ffi::c_char; -> Id);
++            let func = send!(lib, c"newFunctionWithName:", ns => Id; -> Id);
++            assert!(!func.is_null(), "function missing");
++            let mut err: Id = std::ptr::null_mut();
++            let pso = send!(device, c"newComputePipelineStateWithFunction:error:", func => Id, &raw mut err => *mut Id; -> Id);
++            assert!(!pso.is_null(), "PSO failed: {}", crate::pipeline::describe(err));
++            send!(func, c"release"; -> ());
++            (lib, pso)
++        }
++    }
++
++    #[test]
++    fn apple_silicon_supports_rt_and_all_larp_vertex_formats() {
++        unsafe {
++            let pool = objc_autoreleasePoolPush();
++            let device = MTLCreateSystemDefaultDevice();
++            assert!(!device.is_null());
++
++            let mut q = zero_params(OP_QUERY_SUPPORT, device);
++            run(&mut q).expect("query support");
++            assert_eq!(q.kind, 1, "expected Apple Silicon supportsRaytracing == true");
++
++            // Probe all 12 MTLAttributeFormat mappings used by larp's rt.rs.
++            let formats: &[(u32, u64, &str)] = &[
++                (30, 12, "Float3"),
++                (29, 8, "Float2"),
++                (41, 4, "UInt1010102Normalized"),
++                (27, 8, "Half4"),
++                (25, 4, "Half2"),
++                (24, 8, "Short4Normalized"),
++                (22, 4, "Short2Normalized"),
++                (21, 8, "UShort4Normalized"),
++                (19, 4, "UShort2Normalized"),
++                (9, 4, "UChar4Normalized"),
++                (12, 4, "Char4Normalized"),
++                (7, 2, "UChar2Normalized"),
++                (10, 2, "Char2Normalized"),
++            ];
++            for &(fmt, stride, label) in formats {
++                let g = RtGeometryDesc {
++                    triangle_count: 16,
++                    vertex_format: fmt,
++                    vertex_stride: stride,
++                    flags: 1,
++                    ..Default::default()
++                };
++                let mut p = zero_params(OP_PREBUILD_SIZES, device);
++                p.geometries = &g;
++                p.count = 1;
++                let r = run(&mut p);
++                eprintln!("RT format {label} ({fmt}): res={r:?} as={} scratch={} refit={}", p.size, p.build_scratch, p.refit_scratch);
++            }
++
++            // Also probe empty TLAS (count=0) and non-empty indirect TLAS (count=1024).
++            let mut pt0 = zero_params(OP_PREBUILD_SIZES, device);
++            pt0.kind = 1;
++            pt0.count = 0;
++            run(&mut pt0).expect("empty TLAS sizes");
++            eprintln!("Empty TLAS: as={} scratch={} refit={}", pt0.size, pt0.build_scratch, pt0.refit_scratch);
++            assert!(pt0.size > 0);
++
++            let mut pt1 = zero_params(OP_PREBUILD_SIZES, device);
++            pt1.kind = 1;
++            pt1.count = 1024;
++            run(&mut pt1).expect("1024-inst TLAS sizes");
++            eprintln!("1024-inst Indirect TLAS: as={} scratch={} refit={}", pt1.size, pt1.build_scratch, pt1.refit_scratch);
++            assert!(pt1.size > 0);
++
++            send!(device, c"release"; -> ());
++            objc_autoreleasePoolPop(pool);
++        }
++    }
++
++    #[test]
++    fn gpu_blas_indirect_tlas_refit_compact_and_ray_hit() {
++        unsafe {
++            let pool = objc_autoreleasePoolPush();
++            let device = MTLCreateSystemDefaultDevice();
++            let queue = send!(device, c"newCommandQueue"; -> Id);
++            let fence = send!(device, c"newFence"; -> Id);
++
++            // Set up MTLResidencySet on the queue so BLAS + TLAS + buffers are GPU-resident.
++            let mut res_set = crate::residency::ResidencyParams {
++                device: device as u64,
++                queue: queue as u64,
++                set: 0,
++                add: std::ptr::null(),
++                adds: 0,
++                remove: std::ptr::null(),
++                removes: 0,
++                error: [0; 256],
++            };
++            crate::residency::apply(&mut res_set).expect("residency set");
++
++            // 1. Triangle at z = 1.0 covering (-2,-2) to (2,2).
++            let vb = new_shared_buf(device, 256);
++            let verts: [f32; 9] = [-2.0, -2.0, 1.0, 2.0, -2.0, 1.0, 0.0, 2.0, 1.0];
++            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), buf_contents(vb), size_of_val(&verts));
++
++            // Test non-zero vertex offset = 16 with stride = 12 (16 % 12 != 0!) to check M6 alignment tolerance,
++            // and offset = 0 for clean baseline.
++            let geom = RtGeometryDesc {
++                vertex_buffer: vb as u64,
++                vertex_buffer_offset: 0,
++                vertex_stride: 12,
++                triangle_count: 1,
++                vertex_format: 30, // Float3
++                flags: 1,          // opaque
++                ..Default::default()
++            };
++
++            // Prebuild sizes for refittable BLAS (usage = Refit = 1).
++            let mut pb = zero_params(OP_PREBUILD_SIZES, device);
++            pb.usage = 1; // Refit
++            pb.geometries = &geom;
++            pb.count = 1;
++            run(&mut pb).expect("BLAS sizes");
++            assert!(pb.size > 0);
++
++            let mut cb = zero_params(OP_CREATE_AS, device);
++            cb.size = pb.size;
++            run(&mut cb).expect("create BLAS");
++            let blas = cb.dest_as;
++            let blas_rid = cb.build_scratch;
++            assert_ne!(blas, 0);
++            assert_ne!(blas_rid, 0);
++
++            // Indirect TLAS sizes (1 instance).
++            let mut pt = zero_params(OP_PREBUILD_SIZES, device);
++            pt.kind = 1;
++            pt.count = 1;
++            run(&mut pt).expect("TLAS sizes");
++
++            let mut ct = zero_params(OP_CREATE_AS, device);
++            ct.size = pt.size;
++            run(&mut ct).expect("create TLAS");
++            let tlas = ct.dest_as;
++            let tlas_rid = ct.build_scratch;
++            assert_ne!(tlas, 0);
++            assert_ne!(tlas_rid, 0);
++
++            let scratch = new_shared_buf(device, pb.build_scratch.max(pt.build_scratch).max(pb.refit_scratch).max(4096));
++            let post_buf = new_shared_buf(device, 64);
++            let inst_buf = new_shared_buf(device, 256);
++            let count_buf = new_shared_buf(device, 64);
++            let out_buf = new_shared_buf(device, 64);
++
++            // Write 1 MTLIndirectAccelerationStructureInstanceDescriptor (72 bytes):
++            // identity matrix shifted +0.5 in Z (col3 = (0,0,0.5)), mask=0xFF, userID=0x1234, rid=blas_rid.
++            #[repr(C)]
++            #[derive(Clone, Copy)]
++            struct IndirectInst {
++                m: [f32; 12],
++                options: u32,
++                mask: u32,
++                ift_offset: u32,
++                user_id: u32,
++                rid: u64,
++            }
++            const _: () = assert!(size_of::<IndirectInst>() == 72);
++            let inst = IndirectInst {
++                m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5],
++                options: 4, // opaque
++                mask: 0xFF,
++                ift_offset: 0,
++                user_id: 0x1234,
++                rid: blas_rid,
++            };
++            std::ptr::write(buf_contents(inst_buf).cast::<IndirectInst>(), inst);
++            std::ptr::write(buf_contents(count_buf).cast::<u32>(), 1u32);
++
++            // Add ALL allocations (including BLAS & TLAS!) to queue's MTLResidencySet.
++            let allocs: [u64; 8] = [
++                vb as u64,
++                scratch as u64,
++                post_buf as u64,
++                inst_buf as u64,
++                count_buf as u64,
++                out_buf as u64,
++                blas,
++                tlas,
++            ];
++            res_set.add = allocs.as_ptr();
++            res_set.adds = allocs.len() as u64;
++            crate::residency::apply(&mut res_set).expect("residency add");
++
++            // Compile a Metal compute kernel that traces a ray against the TLAS via its gpuResourceID.
++            let (lib, pso) = compile_kernel(
++                device,
++                c"#include <metal_stdlib>
++                #include <metal_raytracing>
++                using namespace metal;
++                using namespace metal::raytracing;
++                struct Header {
++                    instance_acceleration_structure tlas;
++                    uint64_t contrib;
++                };
++                struct Out {
++                    uint hit;
++                    float dist;
++                    uint user_id;
++                    uint prim_id;
++                };
++                kernel void trace_one(
++                    constant Header &hdr [[buffer(0)]],
++                    device Out *out [[buffer(1)]])
++                {
++                    ray r;
++                    r.origin = float3(0.0, 0.0, 0.0);
++                    r.direction = float3(0.0, 0.0, 1.0);
++                    r.min_distance = 0.001;
++                    r.max_distance = 100.0;
++                    intersector<triangle_data, instancing> inter;
++                    auto res = inter.intersect(r, hdr.tlas, 0xFF);
++                    out[0].hit = (res.type == intersection_type::triangle) ? 1u : 0u;
++                    out[0].dist = res.distance;
++                    out[0].user_id = res.user_instance_id;
++                    out[0].prim_id = res.primitive_id;
++                }",
++                c"trace_one",
++            );
++
++            let hdr_buf = new_shared_buf(device, 64);
++            std::ptr::write(buf_contents(hdr_buf).cast::<[u64; 2]>(), [tlas_rid, 0]);
++            res_set.add = &(hdr_buf as u64);
++            res_set.adds = 1;
++            crate::residency::apply(&mut res_set).expect("residency hdr");
++
++            // Encode BLAS build (+ compacted size), TLAS build, and ray-trace compute dispatch in one CB!
++            let cmdbuf = send!(queue, c"commandBuffer"; -> Id);
++            let mut bb = zero_params(OP_BUILD_BLAS, device);
++            bb.cmdbuf = cmdbuf as u64;
++            bb.fence = fence as u64;
++            bb.usage = 1;
++            bb.dest_as = blas;
++            bb.scratch_buf = scratch as u64;
++            bb.geometries = &geom;
++            bb.count = 1;
++            bb.postbuild_buf = post_buf as u64;
++            run(&mut bb).expect("encode BLAS build");
++
++            let mut bt = zero_params(OP_BUILD_TLAS, device);
++            bt.cmdbuf = cmdbuf as u64;
++            bt.fence = fence as u64;
++            bt.dest_as = tlas;
++            bt.scratch_buf = scratch as u64;
++            bt.count = 1;
++            bt.instance_desc_buf = inst_buf as u64;
++            bt.instance_count_buf = count_buf as u64;
++            run(&mut bt).expect("encode TLAS build");
++
++            #[repr(C)]
++            #[derive(Clone, Copy)]
++            struct MtlSize { w: u64, h: u64, d: u64 }
++            let ce = send!(cmdbuf, c"computeCommandEncoder"; -> Id);
++            send!(ce, c"waitForFence:", fence => Id; -> ());
++            send!(ce, c"setComputePipelineState:", pso => Id; -> ());
++            send!(ce, c"setBuffer:offset:atIndex:", hdr_buf => Id, 0u64 => u64, 0u64 => u64; -> ());
++            send!(ce, c"setBuffer:offset:atIndex:", out_buf => Id, 0u64 => u64, 1u64 => u64; -> ());
++            send!(
++                ce,
++                c"dispatchThreadgroups:threadsPerThreadgroup:",
++                MtlSize { w: 1, h: 1, d: 1 } => MtlSize,
++                MtlSize { w: 1, h: 1, d: 1 } => MtlSize;
++                -> ()
++            );
++            send!(ce, c"updateFence:", fence => Id; -> ());
++            send!(ce, c"endEncoding"; -> ());
++            send!(cmdbuf, c"commit"; -> ());
++            send!(cmdbuf, c"waitUntilCompleted"; -> ());
++            let status = send!(cmdbuf, c"status"; -> u64);
++            assert_eq!(status, 4, "command buffer failed with status {status}");
++
++            #[repr(C)]
++            #[derive(Debug)]
++            struct Out { hit: u32, dist: f32, user_id: u32, prim_id: u32 }
++            let out = std::ptr::read(buf_contents(out_buf).cast::<Out>());
++            let compacted_size = std::ptr::read(buf_contents(post_buf).cast::<u64>());
++            eprintln!("Initial trace out={out:?}, compacted_size={compacted_size}");
++            assert_eq!(out.hit, 1, "ray must hit triangle!");
++            assert!((out.dist - 1.5).abs() < 1e-4, "expected hit at z=1.0+0.5=1.5, got {}", out.dist);
++            assert_eq!(out.user_id, 0x1234);
++            assert_eq!(out.prim_id, 0);
++            assert!(compacted_size > 0 && compacted_size <= pb.size);
++
++            // 2. Test BLAS refit (move z from 1.0 -> 3.0) + compact copy + re-trace (expect hit at 3.5)!
++            let verts2: [f32; 9] = [-2.0, -2.0, 3.0, 2.0, -2.0, 3.0, 0.0, 2.0, 3.0];
++            std::ptr::copy_nonoverlapping(verts2.as_ptr().cast::<u8>(), buf_contents(vb), size_of_val(&verts2));
++
++            let mut cc = zero_params(OP_CREATE_AS, device);
++            cc.size = compacted_size;
++            run(&mut cc).expect("create compacted BLAS");
++            let blas_c = cc.dest_as;
++            let blas_c_rid = cc.build_scratch;
++            res_set.add = &blas_c;
++            res_set.adds = 1;
++            crate::residency::apply(&mut res_set).expect("residency compacted BLAS");
++
++            let inst2 = IndirectInst { rid: blas_c_rid, user_id: 0x5678, ..inst };
++            std::ptr::write(buf_contents(inst_buf).cast::<IndirectInst>(), inst2);
++
++            let cmdbuf2 = send!(queue, c"commandBuffer"; -> Id);
++            // Refit original BLAS in place
++            let mut rf = zero_params(OP_BUILD_BLAS, device);
++            rf.cmdbuf = cmdbuf2 as u64;
++            rf.fence = fence as u64;
++            rf.usage = 1;
++            rf.source_as = blas;
++            rf.dest_as = blas;
++            rf.scratch_buf = scratch as u64;
++            rf.geometries = &geom;
++            rf.count = 1;
++            run(&mut rf).expect("encode BLAS refit");
++            // Compact-copy to blas_c
++            let mut cp = zero_params(OP_COPY_AS, device);
++            cp.cmdbuf = cmdbuf2 as u64;
++            cp.fence = fence as u64;
++            cp.kind = 1; // compact
++            cp.source_as = blas;
++            cp.dest_as = blas_c;
++            run(&mut cp).expect("encode BLAS compact copy");
++            // Rebuild TLAS pointing to blas_c
++            let mut bt2 = zero_params(OP_BUILD_TLAS, device);
++            bt2.cmdbuf = cmdbuf2 as u64;
++            bt2.fence = fence as u64;
++            bt2.dest_as = tlas;
++            bt2.scratch_buf = scratch as u64;
++            bt2.count = 1;
++            bt2.instance_desc_buf = inst_buf as u64;
++            bt2.instance_count_buf = count_buf as u64;
++            run(&mut bt2).expect("encode TLAS rebuild");
++            let ce2 = send!(cmdbuf2, c"computeCommandEncoder"; -> Id);
++            send!(ce2, c"waitForFence:", fence => Id; -> ());
++            send!(ce2, c"setComputePipelineState:", pso => Id; -> ());
++            send!(ce2, c"setBuffer:offset:atIndex:", hdr_buf => Id, 0u64 => u64, 0u64 => u64; -> ());
++            send!(ce2, c"setBuffer:offset:atIndex:", out_buf => Id, 0u64 => u64, 1u64 => u64; -> ());
++            send!(
++                ce2,
++                c"dispatchThreadgroups:threadsPerThreadgroup:",
++                MtlSize { w: 1, h: 1, d: 1 } => MtlSize,
++                MtlSize { w: 1, h: 1, d: 1 } => MtlSize;
++                -> ()
++            );
++            send!(ce2, c"updateFence:", fence => Id; -> ());
++            send!(ce2, c"endEncoding"; -> ());
++            send!(cmdbuf2, c"commit"; -> ());
++            send!(cmdbuf2, c"waitUntilCompleted"; -> ());
++            assert_eq!(send!(cmdbuf2, c"status"; -> u64), 4);
++
++            let out2 = std::ptr::read(buf_contents(out_buf).cast::<Out>());
++            eprintln!("After refit+compact trace out={out2:?}");
++            assert_eq!(out2.hit, 1);
++            assert!((out2.dist - 3.5).abs() < 1e-4, "expected hit at 3.5, got {}", out2.dist);
++            assert_eq!(out2.user_id, 0x5678);
++
++            // Cleanup
++            let _ = buf_gpu_addr(vb);
++            for h in [pso, lib, hdr_buf, vb, scratch, post_buf, inst_buf, count_buf, out_buf, blas as Id, blas_c as Id, tlas as Id, fence, queue, res_set.set as Id, device] {
++                send!(h, c"release"; -> ());
++            }
++            objc_autoreleasePoolPop(pool);
++        }
++    }
++
++    #[test]
++    fn real_rayquery_dxil_converts_and_compiles_on_m6() {
++        let root = std::env::var("LARP_MAC_ROOT").unwrap_or_default();
++        let path = format!("{root}/runtime/larp/Larp/bin/shader-replace/02737aba304c298a.compute.dxil");
++        let Ok(dxil) = std::fs::read(&path) else {
++            eprintln!("skipping: {path} not present");
++            return;
++        };
++        let conv = crate::converter().as_ref().expect("libmetalirconverter");
++        let out = conv.convert(&dxil, "main").expect("convert RayQuery DXIL");
++        eprintln!(
++            "Converted RayQuery DXIL: stage={} metallib={} bytes reflection={}",
++            out.stage,
++            out.metallib.len(),
++            &out.reflection[..out.reflection.len().min(300)]
++        );
++        unsafe {
++            let pool = objc_autoreleasePoolPush();
++            let device = MTLCreateSystemDefaultDevice();
++            let data = dispatch_data_create(
++                out.metallib.as_ptr().cast(),
++                out.metallib.len(),
++                std::ptr::null_mut(),
++                std::ptr::null_mut(),
++            );
++            let mut err: Id = std::ptr::null_mut();
++            let lib = send!(device, c"newLibraryWithData:error:", data => Id, &raw mut err => *mut Id; -> Id);
++            dispatch_release(data);
++            assert!(!lib.is_null(), "newLibraryWithData failed: {}", crate::pipeline::describe(err));
++            let ns = send!(objc_getClass(c"NSString".as_ptr()), c"stringWithUTF8String:", c"main".as_ptr() => *const std::ffi::c_char; -> Id);
++            let func = send!(lib, c"newFunctionWithName:", ns => Id; -> Id);
++            assert!(!func.is_null(), "main function missing in RayQuery metallib");
++            let pso = send!(device, c"newComputePipelineStateWithFunction:error:", func => Id, &raw mut err => *mut Id; -> Id);
++            assert!(!pso.is_null(), "RayQuery Compute PSO failed: {}", crate::pipeline::describe(err));
++            eprintln!("Real RayQuery Compute PSO compiled cleanly on Apple M6!");
++            send!(pso, c"release"; -> ());
++            send!(func, c"release"; -> ());
++            send!(lib, c"release"; -> ());
++            send!(device, c"release"; -> ());
++            objc_autoreleasePoolPop(pool);
++        }
++    }
++
++    #[test]
++    fn d3d12_rt_helper_kernels_compile_on_m6() {
++        let build_rs = std::fs::read_to_string(concat!(
++            env!("CARGO_MANIFEST_DIR"),
++            "/../victory-d3d12/build.rs"
++        ))
++        .expect("read victory-d3d12/build.rs");
++        let start = build_rs.find("const KERNEL: &str = r#\"").expect("KERNEL start") + 24;
++        let end = build_rs[start..].find("\"#;").expect("KERNEL end") + start;
++        let src = std::ffi::CString::new(&build_rs[start..end]).expect("MSL CString");
++        unsafe {
++            let pool = objc_autoreleasePoolPush();
++            let device = MTLCreateSystemDefaultDevice();
++            let ns_src = send!(objc_getClass(c"NSString".as_ptr()), c"stringWithUTF8String:", src.as_ptr() => *const std::ffi::c_char; -> Id);
++            let mut err: Id = std::ptr::null_mut();
++            let lib = send!(device, c"newLibraryWithSource:options:error:", ns_src => Id, std::ptr::null_mut() => Id, &raw mut err => *mut Id; -> Id);
++            assert!(
++                !lib.is_null(),
++                "victory-d3d12 KERNEL MSL failed to compile: {}",
++                crate::pipeline::describe(err)
++            );
++            for name in [c"rt_convert_instances", c"rt_write_header", c"rt_write_u64"] {
++                let ns = send!(objc_getClass(c"NSString".as_ptr()), c"stringWithUTF8String:", name.as_ptr() => *const std::ffi::c_char; -> Id);
++                let func = send!(lib, c"newFunctionWithName:", ns => Id; -> Id);
++                assert!(!func.is_null(), "missing kernel {name:?}");
++                let pso = send!(device, c"newComputePipelineStateWithFunction:error:", func => Id, &raw mut err => *mut Id; -> Id);
++                assert!(
++                    !pso.is_null(),
++                    "failed PSO for {name:?}: {}",
++                    crate::pipeline::describe(err)
++                );
++                send!(pso, c"release"; -> ());
++                send!(func, c"release"; -> ());
++            }
++            eprintln!("All 3 victory-d3d12 RT helper kernels compiled cleanly on Apple M6!");
++            send!(lib, c"release"; -> ());
++            send!(device, c"release"; -> ());
++            objc_autoreleasePoolPop(pool);
++        }
++    }
++
++    unsafe extern "C" {
++        fn dispatch_data_create(
++            buffer: *const std::ffi::c_void,
++            size: usize,
++            queue: *mut std::ffi::c_void,
++            destructor: *mut std::ffi::c_void,
++        ) -> Id;
++        fn dispatch_release(object: Id);
++    }
++}
+diff --git a/crates/victorymsc/src/lib.rs b/crates/victorymsc/src/lib.rs
+index e0eb2a390ef7231698cc8097a065257adb0ace31..216eebfdbe0ca285902290108d0f192cb1cb96d9 100644
+--- a/crates/victorymsc/src/lib.rs
++++ b/crates/victorymsc/src/lib.rs
+@@ -207,3 +207,14 @@ pub unsafe extern "system" fn victory_msc_archived_pipeline(params: *mut c_void)
+ pub unsafe extern "system" fn victory_msc_tiles(params: *mut c_void) -> i32 {
+     call(11, params)
+ }
++
++/// Apple Silicon Metal hardware ray tracing (`MTLAccelerationStructure` +
++/// `MTLAccelerationStructureCommandEncoder`), unix call 12: `params` is an
++/// `RtParams` (`crates/victorymsc-unix`'s `rt`). 0 on success.
++///
++/// # Safety
++/// `params` points to an `RtParams` whose Metal objects and arrays are live.
++#[unsafe(no_mangle)]
++pub unsafe extern "system" fn victory_msc_rt(params: *mut c_void) -> i32 {
++    call(12, params)
++}

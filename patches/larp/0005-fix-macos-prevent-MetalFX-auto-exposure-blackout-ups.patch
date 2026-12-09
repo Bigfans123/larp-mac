@@ -1,0 +1,1903 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:49:08 +0800
+Subject: [PATCH 05/11] fix(macos): prevent MetalFX auto-exposure blackout,
+ upscaler=off crash, and 16 GB UMA thrash
+
+- Default MTLFXTemporalScaler auto-exposure to off (opt-in via
+  LARP_METALFX_AUTO_EXPOSURE=1) to prevent single +Inf HDR texels from
+  zeroing the entire upscaled output on Apple Silicon M6
+- Harden MetalFX temporal & 2x frame interpolation: check encode status before
+  presenting, reset history on cuts/skips/resizes/>160ms gaps, handle
+  reversed-Z infinite far plane, default native UI composite off
+  (LARP_METALFX_FG_UI=1 opt-in), clamp 4x->2x, and expose jitter/MV-space overrides
+- Guard native upscaler=off against fractional scaling_mode values in
+  settings.ini across all consoles to eliminate the 0xc0000005 read 0x98 crash
+- Enforce safe 16 GiB UMA auto budgets in cardmem (9/32 ceiling = 4608 MiB)
+  and pager (2560 MiB at reduced texture detail, 3584 MiB at full detail)
+---
+ crates/larp-gpu/src/cardmem.rs                |  43 +-
+ crates/larp-gpu/src/dlss.rs                   |   9 +-
+ crates/larp-gpu/src/dlssfg.rs                 |  55 +-
+ crates/larp-gpu/src/fsr.rs                    |  44 +-
+ crates/larp-gpu/src/hudless.rs                |   1 +
+ crates/larp-gpu/src/metalfx.rs                | 603 ++++++++++++------
+ crates/larp-gpu/src/pager.rs                  |  60 +-
+ crates/larp-hle/src/settings.rs               |  65 +-
+ crates/larp-hle/src/settings/menu.rs          |  20 +-
+ crates/larp-hle/tests/native_metal_scaling.rs |  55 ++
+ docs/environment-variables.md                 |  12 +-
+ 11 files changed, 710 insertions(+), 257 deletions(-)
+ create mode 100644 crates/larp-hle/tests/native_metal_scaling.rs
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 4ec745e8e8d6dedc3608e30fb48b5e0fe304e5e2..b659d9a45ffcae3ef3f967bb58fea5482a283473 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -171,6 +171,23 @@ pub(crate) fn uma_ram_headroom_bytes(total: u64) -> u64 {
+     uma_ram_headroom_for(total, custom)
+ }
+ 
++pub(crate) fn small_uma_ram(total: u64) -> bool {
++    total != 0 && total <= 16 << 30
++}
++
++/// Reserve 9/32 of host RAM for automatic card budgeting on small UMA hosts.
++/// At 16 GiB that is 4608 MiB. An explicit cap still takes the lower of the
++/// launcher's request and the OS budget.
++fn uma_ceiling(system: u64, total: u64, asked: u64) -> u64 {
++    if asked != 0 {
++        system.min(asked)
++    } else if small_uma_ram(total) {
++        system.min(total * 9 / 32)
++    } else {
++        system
++    }
++}
++
+ /// Effective card budget on a unified-memory host: caps `system` so GPU `used`
+ /// leaves at least `headroom` of free host RAM (`avail`). When `avail` falls
+ /// below `headroom`, the budget contracts below `used` by the deficit so
+@@ -205,10 +222,11 @@ fn look() -> (Option<Figures>, u64) {
+     let asked = ASKED.load(Relaxed);
+     l.figures = crate::host::host().and_then(|h| {
+         let [system, used, ..] = h.video_memory()?;
+-        let effective_system = if h.is_uma()
++        let budget = if h.is_uma()
+             && let Some((avail, total)) = crate::host::physical_ram()
+         {
+             let headroom = uma_ram_headroom_bytes(total);
++            let ceiling = uma_ceiling(system, total, asked);
+             static SAID_UMA: std::sync::Once = std::sync::Once::new();
+             SAID_UMA.call_once(|| {
+                 tracing::info!(
+@@ -216,18 +234,17 @@ fn look() -> (Option<Figures>, u64) {
+                     avail_mb = avail >> 20,
+                     headroom_mb = headroom >> 20,
+                     system_mb = system >> 20,
++                    ceiling_mb = ceiling >> 20,
+                     "card memory: UMA host RAM pressure active (LARP_UMA_RAM_HEADROOM_MB to adjust)"
+                 );
+             });
+-            uma_budget(system, used, avail, headroom)
++            uma_budget(system, used, avail, headroom).min(ceiling)
++        } else if asked != 0 {
++            system.min(asked)
+         } else {
+             system
+         };
+-        Some(Figures {
+-            budget: if asked == 0 { effective_system } else { effective_system.min(asked) },
+-            system,
+-            used,
+-        })
++        Some(Figures { budget, system, used })
+     });
+     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+     PLACED_SINCE.store(0, Relaxed);
+@@ -413,7 +430,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+          placed {} on 4 KiB, {} MB less than at 64 KiB",
+         mb(f.target()),
+         mb(f.budget),
+-        if f.budget < f.system { " (--card-budget)" } else { "" },
++        if f.budget < f.system { format!(" (system {} MB)", mb(f.system)) } else { String::new() },
+         if f.used > f.target() { "over" } else { "under" },
+         mb(f.used.abs_diff(f.target())),
+         c[LOOKS_OVER],
+@@ -432,6 +449,16 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+ mod uma_tests {
+     use super::*;
+ 
++    #[test]
++    fn small_uma_auto_ceiling_preserves_explicit_and_tighter_system_budgets() {
++        const MIB: u64 = 1 << 20;
++        assert_eq!(uma_ceiling(12124 * MIB, 16 << 30, 0), 4608 * MIB);
++        assert_eq!(uma_ceiling(3 << 30, 16 << 30, 0), 3 << 30);
++        assert_eq!(uma_ceiling(12124 * MIB, 16 << 30, 5 << 30), 5 << 30);
++        assert_eq!(uma_ceiling(12124 * MIB, 32 << 30, 0), 12124 * MIB);
++        assert_eq!(uma_ceiling(12124 * MIB, 0, 0), 12124 * MIB);
++    }
++
+     #[test]
+     fn uma_budget_caps_16gb_pressure_and_preserves_large_ram_hosts() {
+         const GIB: u64 = 1 << 30;
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 2ea80249558c5079e3f29c4f5904a727ede72749..db66ba49d20b4566de0633b8b9a6047bca81569e 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -62,6 +62,13 @@ pub fn wanted() -> bool {
+     *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
+ }
+ 
++/// Whether the layer can accept a render-scale override. Settings can be
++/// read before the first upscaler pick, so this query must not latch `taken()`.
++/// A pending switch to the native upscaler also keeps the title's scale.
++pub fn answers_for_settings() -> bool {
++    wanted() && NOT_USED.get().is_none() && on() && asked_upscaler() != OWN
++}
++
+ /// [`wanted`] for the variable's value: every value but `off` or `0`, the
+ /// settings' off by its text or its number (`larp_hle::settings`).
+ fn wanted_for(value: Option<&str>) -> bool {
+@@ -1280,7 +1287,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
+         flags = format_args!("{:#x}", ctx.flags),
+         hdr = ctx.flags & FFX_HDR != 0,
+         depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0,
+-        auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0,
++        title_auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0,
+         max_render = format_args!("{}x{}", ctx.max_render[0], ctx.max_render[1]),
+         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
+         "upscaler: the title made its FidelityFX context"
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 0160cb9227ff8d648d85d5dbcdcdc86b3a961a2d..6c66a69996c368562354169f9e972cfccfcee75a 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -930,7 +930,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+     }
+     list.hold(Box::new(copies.clone()));
+     COPIED.fetch_add(1, Relaxed);
+-    let inputs = Inputs {
++    let mut inputs = Inputs {
+         copies,
+         render: d.render,
+         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
+@@ -947,7 +947,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+     let key = title_list as usize;
+     let mut pending = held(&PENDING);
+     // A list may record another upscaler dispatch before it is submitted.
+-    pending.retain(|(k, _)| *k != key);
++    let earlier = take_pending(&mut pending, key);
++    inputs.reset |= earlier.is_some() && running() == Some(Generator::MetalFx);
+     if pending.len() >= 8 {
+         pending.remove(0);
+         UNSUBMITTED.fetch_add(1, Relaxed);
+@@ -983,8 +984,8 @@ pub(crate) fn submitted(lists: &[This]) {
+     for &list in lists {
+         if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
+             let mut submitted = held(&SUBMITTED);
+-            // A dispatch no present took: its reset still counts.
+-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
++            // Its vectors step back to a dispatch no present took.
++            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset || running() == Some(Generator::MetalFx));
+             *submitted = Some(inputs);
+         }
+     }
+@@ -1134,6 +1135,8 @@ struct Made {
+     render: [u32; 2],
+     /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
+     flags: u32,
++    /// MetalFX fixes the depth and motion formats and sizes at creation.
++    metal_inputs: Option<[(u64, u32, i32); 2]>,
+ }
+ 
+ /// A generator's feature: NGX's, or AMD's context.
+@@ -2045,7 +2048,13 @@ pub(crate) fn present(
+         // Half the last step and half the one before: one long frame does
+         // not double the next frame's steps.
+         let step = clamp_step(p.step);
+-        p.interval = (p.interval + step) / 2;
++        if generator == Generator::MetalFx && p.step > step {
++            // A loading gap starts new history. Keep it out of the pacing
++            // average for the first generated frame after the gap.
++            p.anew = true;
++        } else {
++            p.interval = (p.interval + step) / 2;
++        }
+     }
+     let inputs = held(&SUBMITTED).take();
+     // Why this frame is presented as it is, if it is.
+@@ -2059,10 +2068,14 @@ pub(crate) fn present(
+         return aside(p, &STEPPED_ASIDE);
+     }
+     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
++    if generator == Generator::MetalFx && (inputs.vectors_jittered || inputs.vectors_size != inputs.render) {
++        // The bridge takes unjittered motion at the depth resolution.
++        return aside(p, &STEPPED_ASIDE);
++    }
+     let view = match inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) {
+         Some(v) => v,
+         None if generator == Generator::MetalFx => {
+-            View::projection_only(&inputs).unwrap_or_else(|| View::synthetic(size))
++            View::projection_only(&inputs).unwrap_or_else(|| View::synthetic(inputs.render))
+         }
+         None => {
+             static SAID: AtomicBool = AtomicBool::new(false);
+@@ -2101,6 +2114,7 @@ pub(crate) fn present(
+         generator,
+         picture,
+         render: inputs.render,
++        metal_inputs: (generator == Generator::MetalFx).then_some(inputs.copies.made_for),
+         flags: match generator {
+             Generator::Dlss | Generator::Mvfg | Generator::MetalFx => 0,
+             Generator::Fsr | Generator::Ditto => {
+@@ -2126,7 +2140,9 @@ pub(crate) fn present(
+     // Why the generation failed, if it did.
+     let mut failure: Option<String> = None;
+     let swap_chain = p.swap_chain.as_raw();
+-    let frame_ms = p.step.as_secs_f32() * 1000.0;
++    let frame_seconds = p.step.as_secs_f32();
++    let frame_ms = frame_seconds * 1000.0;
++    let mut interpolated = true;
+     // The colour without the interface is only wanted where the interface is no
+     // plane of the present ([`crate::hudless`]).
+     let hudless = if over.is_empty() { hudless } else { None };
+@@ -2260,21 +2276,27 @@ pub(crate) fn present(
+                     }
+                     Of::MetalFx(context) => {
+                         let frame = crate::metalfx::FrameInterpInput {
++                            hudless: hudless.as_ref(),
+                             depth: &inputs.copies.depth,
+                             vectors: &inputs.copies.vectors,
+                             picture: &pictures.kept,
+                             output: &pictures.generated[0],
+                             jitter: inputs.jitter,
+                             motion_scale: inputs.vectors_scale,
+-                            delta_time: frame_ms / 1000.0,
+-                            near: view.near,
+-                            far: view.far,
+-                            fov_degrees: view.fov.to_degrees(),
++                            delta_time: frame_seconds,
++                            // Preserve a finite near plane even when the far plane
++                            // prevented construction of a complete projection matrix.
++                            near: inputs.planes[0],
++                            far: inputs.planes[1],
++                            fov_radians: inputs.fov,
+                             aspect: view.aspect,
+                             reset,
+                             depth_reversed: inputs.depth_inverted,
+                         };
+-                        failure = context.generate(list, &frame, &mut extra_retire).err();
++                        match context.generate(list, &frame, &mut extra_retire) {
++                            Ok(valid) => interpolated = valid,
++                            Err(why) => failure = Some(why),
++                        }
+                     }
+                 }
+                 let to_show: Vec<_> = pictures
+@@ -2317,6 +2339,9 @@ pub(crate) fn present(
+         );
+         return aside(p, failed);
+     }
++    if failure.is_none() && let Some(Of::MetalFx(context)) = feature.as_ref().map(|f| &f.of) {
++        failure = context.check_encode().err();
++    }
+     if feature.is_none() || failure.is_some() {
+         failed.fetch_add(1, Relaxed);
+         if let Some(why) = failure {
+@@ -2352,6 +2377,11 @@ pub(crate) fn present(
+     p.anew = false;
+     p.earlier = Some(view);
+     RESETS.fetch_add(u64::from(reset), Relaxed);
++    if !interpolated {
++        // The reset encode seeded history. There is no intermediate picture to pace.
++        p.show(host, Shown::Kept);
++        return true;
++    }
+     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+     // The first generated frame now; the others and the title's own at
+     // even steps of its frame time.
+@@ -2379,6 +2409,7 @@ pub(crate) fn before_resize() {
+     p.anew = true;
+     p.earlier = None;
+     p.wait();
++    forget_inputs();
+ }
+ 
+ /// Whether the steps between shown pictures start when the card has made
+diff --git a/crates/larp-gpu/src/fsr.rs b/crates/larp-gpu/src/fsr.rs
+index 65560dbdd6dc04503b4b914105119a561810f0e1..96e650c162c37504dd2d2e6b18f24eba6f9bd6a3 100644
+--- a/crates/larp-gpu/src/fsr.rs
++++ b/crates/larp-gpu/src/fsr.rs
+@@ -369,6 +369,37 @@ fn legacy_state(state: u32) -> u32 {
+     MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+ }
+ 
++/// Move the named upscale resources from their FFX-declared states for this
++/// dispatch. Shader reads use GENERIC_READ (also COPY_SOURCE) on title textures.
++pub(crate) fn move_upscale_resources(
++    list: &crate::host::HostList,
++    resources: &[ffx::Resource; 7],
++    slots: &[usize],
++) -> Vec<(usize, u32, u32)> {
++    let mut moved = Vec::new();
++    for &i in slots {
++        let r = resources[i];
++        let needs = if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
++        if r.state & needs != 0 || r.resource.is_null() || crate::resource::host_side(r.resource as This).is_none() {
++            continue;
++        }
++        let (from, to) = (legacy_state(r.state), legacy_state(needs));
++        crate::barriers::title_transition(list, r.resource as usize, u32::MAX, from, to);
++        moved.push((i, from, to));
++    }
++    moved
++}
++
++pub(crate) fn restore_upscale_resources(
++    list: &crate::host::HostList,
++    resources: &[ffx::Resource; 7],
++    moved: &[(usize, u32, u32)],
++) {
++    for &(i, from, to) in moved.iter().rev() {
++        crate::barriers::title_transition(list, resources[i].resource as usize, u32::MAX, to, from);
++    }
++}
++
+ fn once_failed(what: &str, result: u32) {
+     FAILED.fetch_add(1, Relaxed);
+     static SAID: AtomicBool = AtomicBool::new(false);
+@@ -414,14 +445,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+         // Each resource stated as the title states it, where that holds
+         // the runtime's use; else moved for the dispatch (module comment).
+         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+-        let moved: Vec<(usize, u32, u32)> = (0..7)
+-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+-            .filter(|&i| title.resources[i].state & needs(i) == 0)
+-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+-            .collect();
+-        for &(i, from, to) in &moved {
+-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+-        }
++        let moved = move_upscale_resources(list, &title.resources, &[0, 1, 2, 3, 4, 5, 6]);
+         let host: Vec<_> = (0..7)
+             .map(|i| match i {
+                 OUTPUT => crate::dlss::output_resource(list, named[i]),
+@@ -465,9 +489,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+                 );
+             }
+         }
+-        for &(i, from, to) in &moved {
+-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+-        }
++        restore_upscale_resources(list, &title.resources, &moved);
+         let Some(result) = result else { return };
+         // The runtime left the list in a state of its own.
+         state.after_foreign(list);
+diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
+index 38e13083bd09bad93504f595fc775f0164759ef8..60e2ca29c281b4463e66e723c9c334c0018b88fa 100644
+--- a/crates/larp-gpu/src/hudless.rs
++++ b/crates/larp-gpu/src/hudless.rs
+@@ -56,6 +56,7 @@ pub(crate) fn wanted() -> bool {
+         }
+     }
+     !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
++        && (crate::dlssfg::running() != Some(crate::dlssfg::Generator::MetalFx) || crate::metalfx::native_interp_ui())
+ }
+ 
+ /// The host textures of the last presents (their addresses): the textures
+diff --git a/crates/larp-gpu/src/metalfx.rs b/crates/larp-gpu/src/metalfx.rs
+index a5179976892212414af5790d7bb5f4efc314f8d6..95700c2b9681f9064f904e911bf69602b45d4327 100644
+--- a/crates/larp-gpu/src/metalfx.rs
++++ b/crates/larp-gpu/src/metalfx.rs
+@@ -28,7 +28,7 @@
+ 
+ use std::collections::HashMap;
+ use std::ffi::{CStr, c_char, c_void};
+-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+@@ -926,17 +926,20 @@ fn copy_subresource_region(
+         back: 1,
+     };
+     // SAFETY: `list` is open and both textures have valid subresource 0.
+-    unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box)) };
++    unsafe {
++        let src_desc = src.GetDesc();
++        let full = src_desc.Width == u64::from(width) && src_desc.Height == height;
++        list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, (!full).then_some(&src_box as *const _));
++    }
+ }
+ 
+-fn record_metal_work<F: FnOnce(Handle, Handle) + Send + Sync + 'static>(
++fn record_metal_work<F: Fn(Handle, Handle) + Send + Sync + 'static>(
+     d3d12: &D3d12Exports,
+     list: &ID3D12GraphicsCommandList,
+     label: &CStr,
+     f: F,
+ ) -> Result<(), i32> {
+-    struct Ctx<F>(Option<F>);
+-    unsafe extern "system" fn run_cb<F: FnOnce(Handle, Handle) + Send + Sync + 'static>(
++    unsafe extern "system" fn run_cb<F: Fn(Handle, Handle) + Send + Sync + 'static>(
+         ctx: *mut c_void,
+         cmdbuf: Handle,
+         fence: Handle,
+@@ -944,20 +947,18 @@ fn record_metal_work<F: FnOnce(Handle, Handle) + Send + Sync + 'static>(
+         if ctx.is_null() {
+             return;
+         }
+-        // SAFETY: `ctx` is `Box<Ctx<F>>` owned until `release_cb`.
+-        let c = unsafe { &mut *ctx.cast::<Ctx<F>>() };
+-        if let Some(f) = c.0.take() {
+-            f(cmdbuf, fence);
+-        }
++        // SAFETY: victory-d3d12 owns the closure until release and may replay this list.
++        let encode = unsafe { &*ctx.cast::<F>() };
++        encode(cmdbuf, fence);
+     }
+     unsafe extern "system" fn release_cb<F>(ctx: *mut c_void) {
+         if !ctx.is_null() {
+             // SAFETY: matches `Box::into_raw` below.
+-            drop(unsafe { Box::from_raw(ctx.cast::<Ctx<F>>()) });
++            drop(unsafe { Box::from_raw(ctx.cast::<F>()) });
+         }
+     }
+ 
+-    let boxed = Box::into_raw(Box::new(Ctx(Some(f))));
++    let boxed = Box::into_raw(Box::new(f));
+     let work = MetalWork {
+         run: run_cb::<F>,
+         release: release_cb::<F>,
+@@ -966,8 +967,7 @@ fn record_metal_work<F: FnOnce(Handle, Handle) + Send + Sync + 'static>(
+     };
+     let hr = d3d12.record(list, &work);
+     if hr != 0 {
+-        // SAFETY: `VictoryMetalRecord` failed before taking ownership; release here.
+-        unsafe { release_cb::<F>(boxed.cast()) };
++        // VictoryMetalRecord releases the closure even when it rejects the list.
+         return Err(hr);
+     }
+     Ok(())
+@@ -978,10 +978,80 @@ const FFX_OK: u32 = 0;
+ const FFX_ERROR: u32 = 1;
+ const FFX_HDR: u32 = 1 << 0;
+ const FFX_DEPTH_INVERTED: u32 = 1 << 3;
++#[cfg(test)]
+ const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
+ const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+ const FFX_MV_JITTERED: u32 = 1 << 2;
+ 
++fn opt_in(value: Option<&str>) -> bool {
++    value.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
++}
++
++pub(crate) fn native_interp_ui() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| opt_in(std::env::var("LARP_METALFX_FG_UI").ok().as_deref()))
++}
++
++fn valid_exposure(texture: MetalTexture) -> bool {
++    const R16_FLOAT: u32 = 25; // MTLPixelFormatR16Float
++    (texture.width, texture.height, texture.pixel_format) == (1, 1, R16_FLOAT)
++}
++
++fn positive_or(value: f32, fallback: f32) -> f32 {
++    if value.is_finite() && value > 0.0 { value } else { fallback }
++}
++
++fn motion_scale(scale: [f32; 2]) -> [f32; 2] {
++    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
++}
++
++// FFX scale is in motion-texture pixels. The interpolator measures motion
++// between positions in its two full-resolution color textures.
++fn picture_motion_scale(scale: [f32; 2], render: [u32; 2], picture: [u32; 2]) -> [f32; 2] {
++    motion_scale([0, 1].map(|i| scale[i] * (picture[i] as f32 / render[i] as f32)))
++}
++
++fn jitter_sign(value: Option<&str>) -> [f32; 2] {
++    match value.map(str::trim) {
++        Some(v) if v.eq_ignore_ascii_case("negate") => [-1.0, -1.0],
++        Some(v) if v.eq_ignore_ascii_case("flipx") => [-1.0, 1.0],
++        Some(v) if v.eq_ignore_ascii_case("flipy") => [1.0, -1.0],
++        _ => [1.0, 1.0],
++    }
++}
++
++fn configured_jitter_sign() -> [f32; 2] {
++    jitter_sign(std::env::var("LARP_METALFX_JITTER").ok().as_deref())
++}
++
++fn picture_mv_space(value: Option<&str>) -> bool {
++    !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("render"))
++}
++
++// Both APIs take the sampling offset in render pixels. The default preserves
++// the FFX offset; each sign override can be checked on a stationary edge.
++fn sample_jitter(jitter: [f32; 2], sign: [f32; 2]) -> [f32; 2] {
++    [0, 1].map(|i| if jitter[i].is_finite() { jitter[i] * sign[i] } else { 0.0 })
++}
++
++fn camera_planes(a: f32, b: f32) -> [f32; 2] {
++    let valid = |v: f32| v.is_finite() && v > 0.0;
++    if valid(a) && valid(b) && a != b {
++        return [a.min(b), a.max(b)];
++    }
++    // FFX can swap the two planes for reversed Z, including an infinite far plane.
++    let near = if valid(a) { a } else { b };
++    if valid(near) && near < f32::MAX {
++        [near, (near * 1e5).min(f32::MAX)]
++    } else {
++        [0.1, 1000.0]
++    }
++}
++
++fn fov_degrees(radians: f32) -> f32 {
++    if radians > 0.0 && radians < std::f32::consts::PI { radians.to_degrees() } else { 60.0 }
++}
++
+ fn read_desc<T: Copy>(desc: *const u8, offset: usize) -> T {
+     // SAFETY: caller passes a valid `FfxDispatchDescUpscale` pointer.
+     unsafe { desc.add(offset).cast::<T>().read_unaligned() }
+@@ -1020,8 +1090,8 @@ struct ScalerInstance {
+     output_size: [u32; 2],
+     formats: [u32; 5], // [color, depth, motion, output, reactive]
+     hdr: bool,
+-    auto_exposure: bool,
+     next_dispatch: AtomicU64,
++    last_frame: AtomicU64,
+ }
+ 
+ impl Drop for ScalerInstance {
+@@ -1034,11 +1104,12 @@ impl Drop for ScalerInstance {
+ }
+ 
+ impl ScalerInstance {
+-    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
+-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
++    fn needs_reset(&self, dispatch: u64, frame: u64, title_reset: bool) -> bool {
++        title_reset || self.next_dispatch.load(Relaxed) != dispatch || frame.saturating_sub(self.last_frame.load(Relaxed)) > 1
+     }
+ 
+-    fn evaluated(&self, dispatch: u64, ok: bool) {
++    fn evaluated(&self, dispatch: u64, frame: u64, ok: bool) {
++        self.last_frame.store(frame, Relaxed);
+         self.next_dispatch
+             .store(if ok { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+     }
+@@ -1047,11 +1118,11 @@ impl ScalerInstance {
+ /// MetalFX context attached to a FidelityFX upscaler context (`dlss::Context`).
+ pub(crate) struct UpscaleContext {
+     flags: u32,
+-    #[allow(dead_code)]
+     max_render: [u32; 2],
+-    #[allow(dead_code)]
+     max_upscale: [u32; 2],
+     prefer_spatial: bool,
++    jitter_sign: [f32; 2],
++    auto_exposure: bool,
+     scaler: Mutex<Option<Arc<ScalerInstance>>>,
+     scratch: ScratchPool,
+     dispatches: AtomicU64,
+@@ -1066,6 +1137,9 @@ impl UpscaleContext {
+             max_render,
+             max_upscale,
+             prefer_spatial: upscaler_preference() == UpscalePreference::SpatialOnly,
++            jitter_sign: configured_jitter_sign(),
++            // A single infinite HDR texel can black out the entire auto-exposure reduction on M6.
++            auto_exposure: opt_in(std::env::var("LARP_METALFX_AUTO_EXPOSURE").ok().as_deref()),
+             scaler: Mutex::new(None),
+             scratch: ScratchPool::default(),
+             dispatches: AtomicU64::new(0),
+@@ -1085,24 +1159,15 @@ impl UpscaleContext {
+         mt_reactive: Option<MetalTexture>,
+         render: [u32; 2],
+         upscale: [u32; 2],
+-        auto_exposure: bool,
+     ) -> Result<Arc<ScalerInstance>, String> {
++        let auto_exposure = self.auto_exposure;
+         let hdr = (self.flags & FFX_HDR) != 0;
+ 
+-        // If all active input textures already match each other in dimensions and
+-        // cover `render`, we can pass them directly (using dynamic input content rect
+-        // when `render` < texture size). Otherwise, normalize to `render` via scratch.
+-        let mut target_in = [mt_color.width, mt_color.height];
+-        let inputs_uniform = target_in[0] >= render[0]
+-            && target_in[1] >= render[1]
+-            && mt_depth.width == target_in[0]
+-            && mt_depth.height == target_in[1]
+-            && mt_motion.width == target_in[0]
+-            && mt_motion.height == target_in[1]
+-            && mt_reactive.is_none_or(|r| r.width == target_in[0] && r.height == target_in[1]);
+-        if !inputs_uniform {
+-            target_in = render;
+-        }
++        // Keep the depth plane whole. D3D12 forbids cropping depth/stencil
++        // subresources. Other inputs can copy their active render rectangle.
++        let target_in = [mt_depth.width, mt_depth.height];
++        let temporal_inputs_fit = mt_depth.width >= render[0] && mt_depth.height >= render[1]
++            && mt_motion.width >= render[0] && mt_motion.height >= render[1];
+         let target_out = upscale;
+         let formats = [
+             mt_color.pixel_format,
+@@ -1112,6 +1177,12 @@ impl UpscaleContext {
+             mt_reactive.map_or(0, |r| r.pixel_format),
+         ];
+ 
++        // The bridge accepts unjittered vectors in the render grid. Cropping
++        // display-resolution vectors would sample a different region of the scene.
++        let can_temporal = temporal_inputs_fit && self.flags & FFX_MV_JITTERED == 0
++            && (self.flags & FFX_DISPLAY_RESOLUTION_MV == 0 || render == upscale)
++            && !self.prefer_spatial && !self.temporal_failed.load(Relaxed)
++            && (p.caps.capabilities & caps::TEMPORAL) != 0;
+         let mut slot = self.scaler.lock().unwrap_or_else(|e| e.into_inner());
+         if let Some(existing) = slot.as_ref() {
+             let matches_cfg = existing.output_size == target_out
+@@ -1120,21 +1191,13 @@ impl UpscaleContext {
+                 && existing.formats[3] == formats[3];
+             let fits = match &existing.kind {
+                 ScalerKind::Temporal { dynamic_content, .. } => {
+-                    matches_cfg
+-                        && existing.formats[1] == formats[1]
+-                        && existing.formats[2] == formats[2]
+-                        && existing.auto_exposure == auto_exposure
+-                        && if *dynamic_content {
+-                            existing.input_size == target_in
+-                                || (render[0] <= existing.input_size[0] && render[1] <= existing.input_size[1])
+-                        } else {
+-                            existing.input_size == target_in
+-                        }
++                    can_temporal && matches_cfg
++                        && existing.formats == formats
++                        && existing.input_size == target_in
++                        && (*dynamic_content || render == target_in)
+                 }
+                 ScalerKind::Spatial { .. } => {
+-                    matches_cfg
+-                        && (existing.input_size == target_in
+-                            || (render[0] <= existing.input_size[0] && render[1] <= existing.input_size[1]))
++                    !can_temporal && matches_cfg && existing.input_size == [mt_color.width, mt_color.height]
+                 }
+             };
+             if fits {
+@@ -1143,10 +1206,6 @@ impl UpscaleContext {
+         }
+ 
+         // Fallback chain Step 1: MTLFXTemporalScaler (unless `metalfx-spatial` or unsupported).
+-        let can_temporal = !self.prefer_spatial
+-            && !self.temporal_failed.load(Relaxed)
+-            && (p.caps.capabilities & caps::TEMPORAL) != 0;
+-
+         if can_temporal {
+             let dynamic_content = target_in != render;
+             let try_temporal = |reactive_fmt: u32| -> Result<(Handle, [u32; 6]), String> {
+@@ -1169,8 +1228,8 @@ impl UpscaleContext {
+                     output_width: target_out[0],
+                     output_height: target_out[1],
+                     flags,
+-                    min_scale: if dynamic_content { p.caps.min_temporal_scale.max(1.0) } else { 0.0 },
+-                    max_scale: if dynamic_content { p.caps.max_temporal_scale.max(2.0) } else { 0.0 },
++                    min_scale: if dynamic_content { p.caps.min_temporal_scale } else { 0.0 },
++                    max_scale: if dynamic_content { p.caps.max_temporal_scale } else { 0.0 },
+                     ..Default::default()
+                 };
+                 let handle = p.fx.temporal_create(&mut tp)?;
+@@ -1179,13 +1238,13 @@ impl UpscaleContext {
+ 
+             let allow_reactive = (p.caps.capabilities & caps::TEMPORAL_REACTIVE_MASK) != 0 && formats[4] != 0;
+             let temporal_res = if allow_reactive {
+-                try_temporal(formats[4]).or_else(|_| try_temporal(0))
++                try_temporal(formats[4]).map(|s| (s, true)).or_else(|_| try_temporal(0).map(|s| (s, false)))
+             } else {
+-                try_temporal(0)
++                try_temporal(0).map(|s| (s, false))
+             };
+ 
+             match temporal_res {
+-                Ok((handle, usage)) => {
++                Ok(((handle, usage), has_reactive)) => {
+                     TEMPORAL_CREATED.fetch_add(1, Relaxed);
+                     ACTIVE_UPSCALER_MODE.store(1, Relaxed);
+                     tracing::info!(
+@@ -1199,7 +1258,7 @@ impl UpscaleContext {
+                         usage = ?usage,
+                         hdr,
+                         auto_exposure,
+-                        reactive = allow_reactive && formats[4] != 0,
++                        reactive = has_reactive,
+                         "MetalFX: MTLFXTemporalScaler created"
+                     );
+                     let inst = Arc::new(ScalerInstance {
+@@ -1207,15 +1266,15 @@ impl UpscaleContext {
+                         kind: ScalerKind::Temporal {
+                             handle,
+                             usage,
+-                            has_reactive: allow_reactive && formats[4] != 0,
++                            has_reactive,
+                             dynamic_content,
+                         },
+                         input_size: target_in,
+                         output_size: target_out,
+                         formats,
+                         hdr,
+-                        auto_exposure,
+                         next_dispatch: AtomicU64::new(0),
++                        last_frame: AtomicU64::new(0),
+                     });
+                     *slot = Some(inst.clone());
+                     return Ok(inst);
+@@ -1263,8 +1322,8 @@ impl UpscaleContext {
+                         output_size: target_out,
+                         formats,
+                         hdr,
+-                        auto_exposure,
+                         next_dispatch: AtomicU64::new(0),
++                        last_frame: AtomicU64::new(0),
+                     });
+                     *slot = Some(inst.clone());
+                     return Ok(inst);
+@@ -1298,6 +1357,7 @@ struct UpscaleParams<'a> {
+     reset: bool,
+     depth_inverted: bool,
+     barriers: BarrierKind,
++    dispatch: u64,
+ }
+ 
+ impl UpscaleContext {
+@@ -1325,14 +1385,22 @@ impl UpscaleContext {
+             .d3d12
+             .texture(params.out)
+             .map_err(|hr| format!("VictoryMetalTexture(out) failed ({hr:#x})"))?;
++        if params.render.contains(&0) || params.upscale.contains(&0)
++            || params.render[0] > self.max_render[0] || params.render[1] > self.max_render[1]
++            || params.render[0] > mt_color.width || params.render[1] > mt_color.height
++            || params.upscale[0] > mt_out.width || params.upscale[1] > mt_out.height
++        {
++            return Err(format!("invalid MetalFX content sizes {:?} -> {:?}", params.render, params.upscale));
++        }
+         let mt_exposure = params
+             .exposure
+-            .and_then(|e| p.d3d12.texture(e).ok().map(|mt| (e, mt)));
++            .filter(|_| !self.auto_exposure)
++            .and_then(|e| p.d3d12.texture(e).ok().filter(|&mt| valid_exposure(mt)).map(|mt| (e, mt)));
+         let mt_reactive = params
+             .reactive
+-            .and_then(|r| p.d3d12.texture(r).ok().map(|mt| (r, mt)));
++            .and_then(|r| p.d3d12.texture(r).ok().map(|mt| (r, mt)))
++            .filter(|(_, mt)| mt.width >= params.render[0] && mt.height >= params.render[1]);
+ 
+-        let auto_exposure = (self.flags & FFX_AUTO_EXPOSURE) != 0 || mt_exposure.is_none();
+         let scaler = self.get_or_create_scaler(
+             p,
+             mt_color,
+@@ -1342,9 +1410,8 @@ impl UpscaleContext {
+             mt_reactive.map(|(_, mt)| mt),
+             params.render,
+             params.upscale,
+-            auto_exposure,
+         )?;
+-        let dispatch = self.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
++        let dispatch = params.dispatch;
+ 
+         // Helper to resolve an input texture, allocating/copying a scratch texture if
+         // `VictoryMetalTexture.usage` lacks required bits or dimensions don't match.
+@@ -1455,10 +1522,10 @@ impl UpscaleContext {
+                 ..
+             } => {
+                 let color_h = prepare_input(hold, 0, params.color, mt_color, usage[0], scaler.input_size, params.render)?;
+-                let depth_h = prepare_input(hold, 1, params.depth, mt_depth, usage[1], scaler.input_size, params.render)?;
++                let depth_h = prepare_input(hold, 1, params.depth, mt_depth, usage[1], scaler.input_size, scaler.input_size)?;
+                 let motion_h = prepare_input(hold, 2, params.vectors, mt_motion, usage[2], scaler.input_size, params.render)?;
+-                let exposure_h = if !auto_exposure && let Some((exp_res, exp_mt)) = mt_exposure {
+-                    prepare_input(hold, 3, exp_res, exp_mt, usage[4], [exp_mt.width, exp_mt.height], [exp_mt.width, exp_mt.height])?
++                let exposure_h = if let Some((exp_res, exp_mt)) = mt_exposure {
++                    prepare_input(hold, 3, exp_res, exp_mt, usage[4], [1, 1], [1, 1])?
+                 } else {
+                     0
+                 };
+@@ -1469,24 +1536,26 @@ impl UpscaleContext {
+                 };
+ 
+                 let scaler_h = *handle;
+-                let reset = scaler.needs_reset(dispatch, params.reset);
++                let title_reset = params.reset;
++                let frame = crate::frame::current();
+                 let fx = p.fx;
+-                let jitter = params.jitter;
+-                let motion_scale = [
+-                    if params.motion_scale[0] == 0.0 { 1.0 } else { params.motion_scale[0] },
+-                    if params.motion_scale[1] == 0.0 { 1.0 } else { params.motion_scale[1] },
+-                ];
+-                let pre_exposure = if params.pre_exposure == 0.0 || !params.pre_exposure.is_finite() {
+-                    1.0
+-                } else {
+-                    params.pre_exposure
+-                };
++                let jitter = sample_jitter(params.jitter, self.jitter_sign);
++                let motion_scale = motion_scale(params.motion_scale);
++                let pre_exposure = positive_or(params.pre_exposure, 1.0);
+                 let render = params.render;
+                 let depth_reversed = u32::from(params.depth_inverted);
+                 let scaler_keep = scaler.clone();
+ 
+                 record_metal_work(&p.d3d12, list, c"metalfx_temporal", move |cmdbuf, fence| {
+-                    let _keep = &scaler_keep;
++                    // A recorded list may be discarded or submitted out of order.
++                    // Only an encode the bridge actually ran supplies history.
++                    let reset = scaler_keep.needs_reset(dispatch, frame, title_reset);
++                    static FIRST: std::sync::Once = std::sync::Once::new();
++                    FIRST.call_once(|| tracing::info!(
++                        ?jitter, ?motion_scale, pre_exposure, exposure_present = exposure_h != 0,
++                        reactive_present = reactive_h != 0, reset, depth_inverted = depth_reversed != 0,
++                        "MetalFX: first temporal dispatch"
++                    ));
+                     let mut enc = TemporalEncodeParams {
+                         scaler: scaler_h,
+                         cmdbuf,
+@@ -1509,12 +1578,12 @@ impl UpscaleContext {
+                     };
+                     // SAFETY: `cmdbuf` and `fence` come from `VictoryMetalRecord`, and all textures/scaler are held alive.
+                     let status = unsafe { fx.temporal_encode(&mut enc) };
++                    scaler_keep.evaluated(dispatch, frame, status == 0);
+                     if status != 0 {
+                         FAILED.fetch_add(1, Relaxed);
+                     }
+                 })
+                 .map_err(|hr| format!("VictoryMetalRecord(temporal) failed ({hr:#x})"))?;
+-                scaler.evaluated(dispatch, true);
+             }
+             ScalerKind::Spatial { handle, usage } => {
+                 let color_h = prepare_input(hold, 0, params.color, mt_color, usage[0], scaler.input_size, params.render)?;
+@@ -1614,6 +1683,7 @@ impl UpscaleContext {
+ /// `ffxDispatch` on a MetalFX upscaler context (`crate::dlss`).
+ pub(crate) fn dispatch(ctx: &UpscaleContext, desc: *const u8, title_list: This) -> u32 {
+     let _zone = larp_tracy::zone!("upscaler: MetalFX dispatch");
++    let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+     if prepared().is_none() {
+         SKIPPED.fetch_add(1, Relaxed);
+         return FFX_ERROR;
+@@ -1623,19 +1693,15 @@ pub(crate) fn dispatch(ctx: &UpscaleContext, desc: *const u8, title_list: This)
+         return FFX_ERROR;
+     };
+ 
+-    let resource = |offset: usize| read_desc::<usize>(desc, offset) as This;
+-    let (color_t, depth_t, vectors_t, exposure_t, reactive_t, out_t) = (
+-        resource(0x18),
+-        resource(0x48),
+-        resource(0x78),
+-        resource(0xA8),
+-        resource(0xD8),
+-        resource(0x138),
+-    );
++    let resources: [crate::ffx::Resource; 7] = read_desc(desc, 0x18);
++    let [color_t, depth_t, vectors_t, exposure_t, reactive_t, _, out_t] = resources.map(|r| r.resource as This);
+     let jitter: [f32; 2] = [read_desc(desc, 0x168), read_desc(desc, 0x16C)];
+     let scale: [f32; 2] = [read_desc(desc, 0x170), read_desc(desc, 0x174)];
+     let render: [u32; 2] = [read_desc(desc, 0x178), read_desc(desc, 0x17C)];
+-    let upscale: [u32; 2] = [read_desc(desc, 0x180), read_desc(desc, 0x184)];
++    let upscale = match read_desc::<[u32; 2]>(desc, 0x180) {
++        [0, 0] => ctx.max_upscale, // FFX permits omitting this size.
++        size => size,
++    };
+     let pre_exposure: f32 = read_desc(desc, 0x194);
+     let reset = read_desc::<u8>(desc, 0x198) != 0;
+ 
+@@ -1644,11 +1710,13 @@ pub(crate) fn dispatch(ctx: &UpscaleContext, desc: *const u8, title_list: This)
+     crate::list::with_state(title_list, |list, state| {
+         ran = true;
+         crate::cardzones::own(list, "layer: upscaler (MetalFX)");
++        let moved = crate::fsr::move_upscale_resources(list, &resources, &[0, 1, 2, 3, 4, 6]);
+         let color = crate::dlss::input_resource(list, color_t);
+         let depth = crate::dlss::input_resource(list, depth_t);
+         let vectors = crate::dlss::input_resource(list, vectors_t);
+         let out = crate::dlss::output_resource(list, out_t);
+         let (Some(color), Some(depth), Some(vectors), Some(out)) = (color, depth, vectors, out) else {
++            crate::fsr::restore_upscale_resources(list, &resources, &moved);
+             SKIPPED.fetch_add(1, Relaxed);
+             static SAID: AtomicBool = AtomicBool::new(false);
+             if !SAID.swap(true, Relaxed) {
+@@ -1686,6 +1754,7 @@ pub(crate) fn dispatch(ctx: &UpscaleContext, desc: *const u8, title_list: This)
+                 reset,
+                 depth_inverted: (ctx.flags & FFX_DEPTH_INVERTED) != 0,
+                 barriers: BarrierKind::EnhancedTitleOutput,
++                dispatch,
+             },
+         );
+         for h in held {
+@@ -1724,6 +1793,7 @@ pub(crate) fn dispatch(ctx: &UpscaleContext, desc: *const u8, title_list: This)
+                 }
+             }
+         }
++        crate::fsr::restore_upscale_resources(list, &resources, &moved);
+         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+     });
+     if !ran {
+@@ -1737,6 +1807,7 @@ pub(crate) fn dispatch(ctx: &UpscaleContext, desc: *const u8, title_list: This)
+ // ---------------------------------------------------------------------------
+ 
+ struct InterpHandle {
++    encode_status: AtomicI32,
+     fx: VictoryFx,
+     handle: Handle,
+ }
+@@ -1756,7 +1827,10 @@ pub(crate) struct FrameInterp {
+     input_size: [u32; 2],
+     output_size: [u32; 2],
+     prev_color: ID3D12Resource,
+-    prev_valid: AtomicBool,
++    ui_enabled: bool,
++    picture_mv_space: bool,
++    jitter_sign: [f32; 2],
++    previous_hudless: AtomicBool,
+     scratch: ScratchPool,
+ }
+ 
+@@ -1767,6 +1841,7 @@ unsafe impl Send for FrameInterp {}
+ unsafe impl Sync for FrameInterp {}
+ 
+ pub(crate) struct FrameInterpInput<'a> {
++    pub hudless: Option<&'a ID3D12Resource>,
+     pub depth: &'a ID3D12Resource,
+     pub vectors: &'a ID3D12Resource,
+     pub picture: &'a ID3D12Resource,
+@@ -1776,7 +1851,7 @@ pub(crate) struct FrameInterpInput<'a> {
+     pub delta_time: f32,
+     pub near: f32,
+     pub far: f32,
+-    pub fov_degrees: f32,
++    pub fov_radians: f32,
+     pub aspect: f32,
+     pub reset: bool,
+     pub depth_reversed: bool,
+@@ -1790,13 +1865,8 @@ impl FrameInterp {
+         depth: &ID3D12Resource,
+         vectors: &ID3D12Resource,
+     ) -> Result<Self, String> {
+-        if available_frame_interpolator().is_err() {
+-            let _ = prepare()?;
+-        }
++        available_frame_interpolator()?;
+         let p = prepared().ok_or("MetalFX is not prepared")?;
+-        if (p.caps.capabilities & caps::FRAME_INTERP) == 0 {
+-            return Err("MetalFX frame interpolator is not supported on this device".to_owned());
+-        }
+         let host = crate::host::host().ok_or("no host D3D12 device")?;
+ 
+         let mt_depth = p
+@@ -1808,16 +1878,22 @@ impl FrameInterp {
+             .texture(vectors)
+             .map_err(|hr| format!("VictoryMetalTexture(vectors) failed ({hr:#x})"))?;
+ 
+-        // Match `depth` and `motion` sizes directly if identical and >= `render`, else normalize to `render`.
+-        let input_size = if mt_depth.width == mt_motion.width
+-            && mt_depth.height == mt_motion.height
+-            && mt_depth.width >= render[0]
+-            && mt_depth.height >= render[1]
++        // The interpolator has no dynamic input-content rectangle.
++        let input_size = render;
++        if render.contains(&0) || size.contains(&0)
++            || mt_depth.width < render[0] || mt_depth.height < render[1]
++            || mt_motion.width < render[0] || mt_motion.height < render[1]
+         {
+-            [mt_depth.width, mt_depth.height]
+-        } else {
+-            [render[0].max(1), render[1].max(1)]
+-        };
++            return Err(format!("MetalFX interpolation inputs do not cover {render:?}"));
++        }
++        // A depth/stencil subresource cannot be cropped in CopyTextureRegion.
++        // SAFETY: the caller holds this live depth resource.
++        let depth_desc = unsafe { depth.GetDesc() };
++        if [mt_depth.width, mt_depth.height] != render
++            && (is_depth_dxgi_format(depth_desc.Format) || depth_desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
++        {
++            return Err(format!("cannot crop the depth/stencil plane to {render:?} for interpolation"));
++        }
+ 
+         // Create `prev_color` matching `size` and `format` (with `ALLOW_RENDER_TARGET` so MetalFX reads it directly).
+         let prev_desc = D3D12_RESOURCE_DESC {
+@@ -1858,40 +1934,62 @@ impl FrameInterp {
+             .texture(&prev_color)
+             .map_err(|hr| format!("VictoryMetalTexture(prev_color) failed ({hr:#x})"))?;
+ 
+-        // ui_format == 0: `dlssfg` composites HUD/planes on its own path when uiTexture is unavailable.
++        // A final composite can have opaque alpha everywhere. Enable native UI
++        // decomposition only when the caller has verified the title's coverage.
++        let native_ui = native_interp_ui();
+         let mut create = Create {
+             device: p.device,
+             color_format: mt_prev.pixel_format,
+             output_format: mt_prev.pixel_format,
+             depth_format: mt_depth.pixel_format,
+             motion_format: mt_motion.pixel_format,
+-            ui_format: 0,
++            ui_format: if native_ui { mt_prev.pixel_format } else { 0 },
+             input: input_size,
+             output: size,
+             ..Default::default()
+         };
+-        let handle = p.fx.create_interp(&mut create)?;
++        let handle = match p.fx.create_interp(&mut create) {
++            Err(_) if native_ui => {
++                create.ui_format = 0;
++                p.fx.create_interp(&mut create)
++            }
++            result => result,
++        }?;
+         Ok(Self {
+             fx: p.fx,
+             d3d12: p.d3d12,
+-            interp: Arc::new(InterpHandle { fx: p.fx, handle }),
++            interp: Arc::new(InterpHandle { fx: p.fx, handle, encode_status: AtomicI32::new(-1) }),
+             usage: create.usage,
+             input_size,
+             output_size: size,
+             prev_color,
+-            prev_valid: AtomicBool::new(false),
++            ui_enabled: create.ui_format != 0,
++            picture_mv_space: picture_mv_space(std::env::var("LARP_METALFX_FG_MV_SPACE").ok().as_deref()),
++            jitter_sign: configured_jitter_sign(),
++            previous_hudless: AtomicBool::new(false),
+             scratch: ScratchPool::default(),
+         })
+     }
+ 
++    /// victory-d3d12 calls the native encoder during ExecuteCommandLists.
++    /// Check its return value after submission, before presenting the generated texture.
++    pub(crate) fn check_encode(&self) -> Result<(), String> {
++        match self.interp.encode_status.load(Relaxed) {
++            0 => Ok(()),
++            status => Err(format!("MetalFX frame encode failed ({status:#x})")),
++        }
++    }
++
++    /// Returns whether there was a previous frame to interpolate from.
+     pub(crate) fn generate(
+         &self,
+         list: &ID3D12GraphicsCommandList,
+         f: &FrameInterpInput<'_>,
+         retire: &mut Vec<Box<dyn std::any::Any + Send>>,
+-    ) -> Result<(), String> {
++    ) -> Result<bool, String> {
++        let previous_ok = self.interp.encode_status.swap(-1, Relaxed) == 0;
+         let host = crate::host::host().ok_or("no host D3D12 device")?;
+-        let mt_color = self
++        let composite = self
+             .d3d12
+             .texture(f.picture)
+             .map_err(|hr| format!("VictoryMetalTexture(picture) failed ({hr:#x})"))?;
+@@ -1912,6 +2010,18 @@ impl FrameInterp {
+             .texture(&self.prev_color)
+             .map_err(|hr| format!("VictoryMetalTexture(prev_color) failed ({hr:#x})"))?;
+ 
++        if [composite.width, composite.height] != self.output_size || composite.pixel_format != mt_prev.pixel_format
++            || [mt_out.width, mt_out.height] != self.output_size || mt_out.pixel_format != mt_prev.pixel_format
++        {
++            return Err("MetalFX frame color no longer matches its history texture".into());
++        }
++        let bare = f.hudless.filter(|_| self.ui_enabled).and_then(|r| {
++            let mt = self.d3d12.texture(r).ok()?;
++            ((mt.width, mt.height, mt.pixel_format) == (composite.width, composite.height, composite.pixel_format))
++                .then_some((r, mt))
++        });
++        let (picture, mt_color) = bare.unwrap_or((f.picture, composite));
++
+         let mut prep_input = |slot: u8,
+                               res: &ID3D12Resource,
+                               mt: MetalTexture,
+@@ -1967,7 +2077,7 @@ impl FrameInterp {
+ 
+         let color_h = prep_input(
+             0,
+-            f.picture,
++            picture,
+             mt_color,
+             self.usage[0],
+             self.output_size,
+@@ -1990,7 +2100,12 @@ impl FrameInterp {
+             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+         )?;
+ 
+-        let use_prev = self.prev_valid.load(Relaxed) && !f.reset;
++        let ui = if bare.is_some() {
++            prep_input(5, f.picture, composite, self.usage[4], self.output_size, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)?
++        } else {
++            0
++        };
++        let use_prev = previous_ok && !f.reset && self.previous_hudless.load(Relaxed) == bare.is_some();
+         let prev_h = if use_prev {
+             prep_input(
+                 4,
+@@ -2004,9 +2119,7 @@ impl FrameInterp {
+             color_h
+         };
+ 
+-        let needs_out_scratch = missing_usage_bits(mt_out.usage, self.usage[1]) != 0
+-            || mt_out.width != self.output_size[0]
+-            || mt_out.height != self.output_size[1];
++        let needs_out_scratch = missing_usage_bits(mt_out.usage, self.usage[1]) != 0;
+         let out_scratch = if needs_out_scratch {
+             // SAFETY: `f.output` is live.
+             let out_desc = unsafe { f.output.GetDesc() };
+@@ -2030,33 +2143,27 @@ impl FrameInterp {
+         let fx = self.fx;
+         let interp_keep = self.interp.clone();
+         let interp_h = self.interp.handle;
+-        let motion_scale = [
+-            if f.motion_scale[0] == 0.0 { 1.0 } else { f.motion_scale[0] },
+-            if f.motion_scale[1] == 0.0 { 1.0 } else { f.motion_scale[1] },
+-        ];
+-        let jitter = f.jitter;
+-        let delta_time = if f.delta_time > 0.0 && f.delta_time.is_finite() {
+-            f.delta_time
+-        } else {
+-            1.0 / 60.0
+-        };
+-        let near = if f.near > 0.0 && f.near.is_finite() { f.near } else { 0.1 };
+-        let far = if f.far > near && f.far.is_finite() { f.far } else { 1000.0 };
+-        let fov_degrees = if f.fov_degrees > 1.0 && f.fov_degrees < 179.0 {
+-            f.fov_degrees
+-        } else {
+-            60.0
+-        };
+-        let aspect = if f.aspect > 0.1 && f.aspect.is_finite() {
+-            f.aspect
++        let motion_scale = if self.picture_mv_space {
++            picture_motion_scale(f.motion_scale, self.input_size, self.output_size)
+         } else {
+-            self.output_size[0].max(1) as f32 / self.output_size[1].max(1) as f32
++            motion_scale(f.motion_scale)
+         };
++        let jitter = sample_jitter(f.jitter, self.jitter_sign);
++        let delta_time = if use_prev { positive_or(f.delta_time, 1.0 / 60.0) } else { 1.0 / 60.0 };
++        let [near, far] = camera_planes(f.near, f.far);
++        let fov_degrees = fov_degrees(f.fov_radians);
++        let aspect = positive_or(f.aspect, self.output_size[0] as f32 / self.output_size[1] as f32);
+         let reset = u32::from(!use_prev);
+         let depth_reversed = u32::from(f.depth_reversed);
++        let picture_space = self.picture_mv_space;
++        let native_ui_enabled = self.ui_enabled;
+ 
+         record_metal_work(&self.d3d12, list, c"metalfx_frame_interp", move |cmdbuf, fence| {
+-            let _keep = &interp_keep;
++            static FIRST: std::sync::Once = std::sync::Once::new();
++            FIRST.call_once(|| tracing::info!(
++                ?jitter, ?motion_scale, picture_space, delta_time, near, far, fov_degrees, aspect,
++                reset, depth_reversed, native_ui_enabled, ui_present = ui != 0, "MetalFX: first frame interpolation"
++            ));
+             let mut enc = Encode {
+                 interpolator: interp_h,
+                 command_buffer: cmdbuf,
+@@ -2065,7 +2172,7 @@ impl FrameInterp {
+                 previous: prev_h,
+                 depth: depth_h,
+                 motion: motion_h,
+-                ui: 0,
++                ui,
+                 output: out_h,
+                 motion_scale,
+                 jitter,
+@@ -2076,10 +2183,11 @@ impl FrameInterp {
+                 aspect,
+                 reset,
+                 depth_reversed,
+-                ui_composited: 0,
++                ui_composited: u32::from(ui != 0),
+             };
+             // SAFETY: live Metal 3 handles inside `VictoryMetalRecord`.
+-            let _ = unsafe { fx.encode_interp(&mut enc) };
++            let status = unsafe { fx.encode_interp(&mut enc) };
++            interp_keep.encode_status.store(status, Relaxed);
+         })
+         .map_err(|hr| format!("VictoryMetalRecord(frame_interp) failed ({hr:#x})"))?;
+ 
+@@ -2117,12 +2225,12 @@ impl FrameInterp {
+             SCRATCH_COPIES.fetch_add(1, Relaxed);
+         }
+ 
+-        // Update `prev_color` with current `f.picture` for the next frame.
+-        // SAFETY: `f.picture` and `self.prev_color` are both in `NON_PIXEL_SHADER_RESOURCE`.
++        // Update `prev_color` with current `picture` for the next frame.
++        // SAFETY: `picture` and `self.prev_color` are both in `NON_PIXEL_SHADER_RESOURCE`.
+         unsafe {
+             list.ResourceBarrier(&[
+                 transition(
+-                    f.picture,
++                    picture,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                     D3D12_RESOURCE_STATE_COPY_SOURCE,
+                 ),
+@@ -2135,13 +2243,13 @@ impl FrameInterp {
+             copy_subresource_region(
+                 list,
+                 &self.prev_color,
+-                f.picture,
++                picture,
+                 self.output_size[0],
+                 self.output_size[1],
+             );
+             list.ResourceBarrier(&[
+                 transition(
+-                    f.picture,
++                    picture,
+                     D3D12_RESOURCE_STATE_COPY_SOURCE,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                 ),
+@@ -2152,9 +2260,9 @@ impl FrameInterp {
+                 ),
+             ]);
+         }
+-        self.prev_valid.store(true, Relaxed);
++        self.previous_hudless.store(bare.is_some(), Relaxed);
+         retire.push(Box::new(self.interp.clone()));
+-        Ok(())
++        Ok(use_prev)
+     }
+ }
+ 
+@@ -2177,6 +2285,65 @@ pub(crate) fn report(frames: f64) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn auto_exposure_needs_an_explicit_opt_in() {
++        for v in [None, Some(""), Some("off"), Some("0"), Some("false"), Some("auto")] {
++            assert!(!opt_in(v), "{v:?}");
++        }
++        for v in ["1", " on ", "TRUE"] {
++            assert!(opt_in(Some(v)), "{v}");
++        }
++    }
++
++    #[test]
++    fn metalfx_motion_and_ui_overrides_preserve_safe_defaults() {
++        let jitter = [0.25, -0.125];
++        assert_eq!(jitter_sign(None), [1.0, 1.0]);
++        assert_eq!(sample_jitter(jitter, jitter_sign(Some("normal"))), jitter);
++        assert_eq!(sample_jitter(jitter, jitter_sign(Some(" NEGATE "))), [-0.25, 0.125]);
++        assert_eq!(sample_jitter(jitter, jitter_sign(Some("flipx"))), [-0.25, -0.125]);
++        assert_eq!(sample_jitter(jitter, jitter_sign(Some("flipy"))), [0.25, 0.125]);
++        assert_eq!(sample_jitter([f32::NAN, 0.5], [1.0, -1.0]), [0.0, -0.5]);
++        assert!(picture_mv_space(None));
++        assert!(picture_mv_space(Some("picture")));
++        assert!(!picture_mv_space(Some(" RENDER ")));
++        assert!(!opt_in(Some("0")));
++        assert!(opt_in(Some("1")));
++    }
++
++    #[test]
++    fn manual_exposure_accepts_only_one_r16float_texel() {
++        let texture = MetalTexture { width: 1, height: 1, pixel_format: 25, ..Default::default() };
++        assert!(valid_exposure(texture));
++        assert!(!valid_exposure(MetalTexture { width: 2, ..texture }));
++        assert!(!valid_exposure(MetalTexture { height: 2, ..texture }));
++        assert!(!valid_exposure(MetalTexture { pixel_format: 65, ..texture }));
++    }
++
++    #[test]
++    fn temporal_parameters_keep_signed_motion_and_finite_positive_exposure() {
++        assert_eq!(picture_motion_scale([-960.0, 540.0], [960, 540], [1920, 1080]), [-1920.0, 1080.0]);
++        assert_eq!(picture_motion_scale([f32::NAN, 0.0], [960, 540], [1920, 1080]), [1.0, 1.0]);
++        assert_eq!(motion_scale([-960.0, 544.0]), [-960.0, 544.0]);
++        assert_eq!(motion_scale([f32::NAN, 0.0]), [1.0, 1.0]);
++        assert_eq!(motion_scale([f32::INFINITY, -2.0]), [1.0, -2.0]);
++        for invalid in [0.0, -2.0, f32::NAN, f32::INFINITY] {
++            assert_eq!(positive_or(invalid, 1.0), 1.0);
++        }
++        assert_eq!(positive_or(0.25, 1.0), 0.25);
++    }
++
++    #[test]
++    fn interpolator_keeps_physical_planes_and_converts_vertical_fov_once() {
++        assert_eq!(camera_planes(0.1, 500.0), [0.1, 500.0]);
++        assert_eq!(camera_planes(500.0, 0.1), [0.1, 500.0]);
++        assert_eq!(camera_planes(f32::NAN, 0.0), [0.1, 1000.0]);
++        assert_eq!(camera_planes(f32::INFINITY, 0.25), [0.25, 25000.0]);
++        assert_eq!(camera_planes(0.5, f32::NAN), [0.5, 50000.0]);
++        assert!((fov_degrees(0.8) - 45.83662).abs() < 0.0001);
++        assert_eq!(fov_degrees(f32::NAN), 60.0);
++    }
++
+     #[test]
+     fn upscaler_preference_parses_spatial_and_temporal_modes() {
+         assert_eq!(parse_upscaler_preference(None), UpscalePreference::AutoTemporalThenSpatial);
+@@ -2301,6 +2468,7 @@ mod metal_hardware_tests {
+ 
+     impl TestGpu {
+         fn new() -> Option<Self> {
++            larp_core::logging::init();
+             let h = crate::host::host()?;
+             if !h.is_uma() {
+                 return None;
+@@ -2600,7 +2768,7 @@ mod metal_hardware_tests {
+     }
+ 
+     #[test]
+-    fn m6_temporal_scaler_upscale_end_to_end() {
++    fn m6_temporal_scaler_keeps_hdr_output_after_one_infinite_pixel() {
+         let Some(g) = TestGpu::new() else {
+             eprintln!("no UMA MetalFX host available: skipped");
+             return;
+@@ -2611,8 +2779,8 @@ mod metal_hardware_tests {
+             return;
+         }
+ 
+-        let (iw, ih) = (128u32, 128u32);
+-        let (ow, oh) = (256u32, 256u32);
++        let (iw, ih) = (960u32, 544u32);
++        let (ow, oh) = (1920u32, 1080u32);
+ 
+         let color = g.tex_2d(
+             iw,
+@@ -2621,23 +2789,57 @@ mod metal_hardware_tests {
+             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+             D3D12_RESOURCE_STATE_COPY_DEST,
+         );
+-        g.upload_tex(&color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, |y, row| {
++        g.upload_tex(&color, D3D12_RESOURCE_STATE_GENERIC_READ, |y, row| {
+             fill_rgba16f_pattern(row, y, iw, ih)
+         });
+ 
+-        let depth = g.tex_2d(
++        let poisoned = g.tex_2d(
+             iw,
+             ih,
+-            DXGI_FORMAT_R32_FLOAT,
+-            D3D12_RESOURCE_FLAG_NONE,
++            DXGI_FORMAT_R16G16B16A16_FLOAT,
++            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+             D3D12_RESOURCE_STATE_COPY_DEST,
+         );
+-        g.upload_tex(&depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, |_y, row| {
+-            for x in 0..iw as usize {
+-                row[x * 4..x * 4 + 4].copy_from_slice(&0.5f32.to_le_bytes());
++        g.upload_tex(&poisoned, D3D12_RESOURCE_STATE_GENERIC_READ, |y, row| {
++            fill_rgba16f_pattern(row, y, iw, ih);
++            // A finite center marker distinguishes this frame from a stale
++            // scratch output left by the clean frame.
++            if (ih / 2 - 16..ih / 2 + 16).contains(&y) {
++                for x in iw / 2 - 16..iw / 2 + 16 {
++                    let at = x as usize * 8;
++                    row[at..at + 2].copy_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
++                }
++            }
++            if y == ih / 4 {
++                let x = (iw / 4) as usize * 8;
++                row[x..x + 2].copy_from_slice(&0x7c00u16.to_le_bytes());
+             }
+         });
+ 
++        let depth = g.tex_2d(
++            iw,
++            ih,
++            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
++            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
++            D3D12_RESOURCE_STATE_DEPTH_WRITE,
++        );
++        // Populate a real depth attachment, as the renderer does.
++        g.reset();
++        let dsv: ID3D12DescriptorHeap;
++        // SAFETY: the descriptor and the depth texture live through execution.
++        unsafe {
++            dsv = g.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
++                NumDescriptors: 1,
++                ..Default::default()
++            }).unwrap();
++            let slot = dsv.GetCPUDescriptorHandleForHeapStart();
++            g.device.CreateDepthStencilView(&depth, None, slot);
++            g.list.ClearDepthStencilView(slot, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.5, 0, None);
++            g.list.ResourceBarrier(&[transition(&depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_GENERIC_READ)]);
++        }
++        g.execute_and_wait();
++
+         let motion = g.tex_2d(
+             iw,
+             ih,
+@@ -2645,7 +2847,7 @@ mod metal_hardware_tests {
+             D3D12_RESOURCE_FLAG_NONE,
+             D3D12_RESOURCE_STATE_COPY_DEST,
+         );
+-        g.upload_tex(&motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, |_y, row| {
++        g.upload_tex(&motion, D3D12_RESOURCE_STATE_GENERIC_READ, |_y, row| {
+             let zero = f32_to_f16_bits(0.0).to_le_bytes();
+             for x in 0..iw as usize {
+                 row[x * 4..x * 4 + 2].copy_from_slice(&zero);
+@@ -2657,14 +2859,16 @@ mod metal_hardware_tests {
+         let output = g.tex_2d(
+             ow,
+             oh,
+-            DXGI_FORMAT_R16G16B16A16_FLOAT,
++            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+         );
+ 
+-        let ctx = UpscaleContext::new(FFX_HDR | FFX_AUTO_EXPOSURE | FFX_DEPTH_INVERTED, [iw, ih], [ow, oh]);
++        let mut ctx = UpscaleContext::new(FFX_HDR | FFX_AUTO_EXPOSURE | FFX_DEPTH_INVERTED, [iw, ih], [ow, oh]);
++        assert!(!ctx.auto_exposure, "run this default-policy regression with LARP_METALFX_AUTO_EXPOSURE unset");
++        ctx.prefer_spatial = false;
+         let mut held = Vec::new();
+-        for frame in 0..2u32 {
++        for frame in 0..3 {
+             g.reset();
+             held.clear();
+             ctx.encode_on_list(
+@@ -2672,7 +2876,7 @@ mod metal_hardware_tests {
+                 &g.list,
+                 &mut held,
+                 &UpscaleParams {
+-                    color: &color,
++                    color: if frame == 1 { &poisoned } else { &color },
+                     depth: &depth,
+                     vectors: &motion,
+                     exposure: None,
+@@ -2680,27 +2884,33 @@ mod metal_hardware_tests {
+                     out: &output,
+                     render: [iw, ih],
+                     upscale: [ow, oh],
+-                    jitter: [0.0, 0.0],
+-                    motion_scale: [1.0, 1.0],
++                    jitter: [0.25, -0.125],
++                    motion_scale: [-960.0, 544.0],
+                     pre_exposure: 1.0,
+                     reset: frame == 0,
+                     depth_inverted: true,
+-                    barriers: BarrierKind::Legacy {
+-                        input_state: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                        output_state: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+-                    },
++                    dispatch: frame + 1,
++                    barriers: BarrierKind::EnhancedTitleOutput,
+                 },
+             )
+             .expect("temporal upscale encode");
+             g.execute_and_wait();
++            let (bytes, pitch, rows) = g.readback_tex(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            assert_eq!(rows, oh);
++            let nonzero = bytes.chunks(pitch as usize).flat_map(|row| row[..ow as usize * 4].chunks_exact(4))
++                .filter(|pixel| u32::from_le_bytes((*pixel).try_into().unwrap()) & 0x07ff_ffff != 0)
++                .count();
++            let center = &bytes[(oh / 2 * pitch + ow / 2 * 4) as usize..][..4];
++            let rgb9e5 = u32::from_le_bytes(center.try_into().unwrap());
++            let red = (rgb9e5 & 511) as f32 * 2.0f32.powi((rgb9e5 >> 27) as i32 - 24);
++            eprintln!("MetalFX HDR frame {frame}: {nonzero}/{} nonzero RGB9E5 pixels, center R={red:.4}", ow * oh);
++            let expected = if frame == 1 { 0.20..0.33 } else { 0.55..0.70 };
++            assert!(expected.contains(&red), "stale or incorrect HDR frame {frame}, center R={red}");
++            let slot = ctx.scaler.lock().unwrap();
++            assert_eq!(slot.as_ref().unwrap().next_dispatch.load(Relaxed), frame + 2);
++            assert!(nonzero > (ow * oh * 99 / 100) as usize);
+         }
+-        held.clear();
+-
+-        let (bytes, pitch, rows) = g.readback_tex(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-        assert_eq!(rows, oh);
+-        let (nonzero, max_sum) = count_nonzero_rgba16f(&bytes, pitch, ow, oh);
+-        eprintln!("larp M6 temporal upscale 128x128->256x256: nonzero={nonzero}/{}, max_sum={max_sum:.3}", ow * oh);
+-        assert!(nonzero > (ow * oh / 2) as usize);
++        assert!(matches!(ctx.scaler.lock().unwrap().as_ref().unwrap().kind, ScalerKind::Temporal { .. }));
+     }
+ 
+     #[test]
+@@ -2775,6 +2985,7 @@ mod metal_hardware_tests {
+                 pre_exposure: 1.0,
+                 reset: true,
+                 depth_inverted: true,
++                dispatch: 1,
+                 barriers: BarrierKind::Legacy {
+                     input_state: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                     output_state: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+@@ -2793,7 +3004,7 @@ mod metal_hardware_tests {
+     }
+ 
+     #[test]
+-    fn m6_frame_interpolator_end_to_end_without_camera_or_ui() {
++    fn m6_frame_interpolator_resets_at_cuts_and_hud_source_changes() {
+         let Some(g) = TestGpu::new() else {
+             eprintln!("no UMA MetalFX host available: skipped");
+             return;
+@@ -2815,6 +3026,17 @@ mod metal_hardware_tests {
+             fill_rgba16f_pattern(row, y, w, h)
+         });
+ 
++        let scene = g.tex_2d(
++            w, h, DXGI_FORMAT_R16G16B16A16_FLOAT,
++            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST,
++        );
++        g.upload_tex(&scene, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, |y, row| {
++            fill_rgba16f_pattern(row, y, w, h);
++            if (32..64).contains(&y) {
++                row[32 * 8..64 * 8].fill(0); // The kept picture supplies the UI in this square.
++            }
++        });
++
+         let depth = g.tex_2d(
+             w,
+             h,
+@@ -2861,14 +3083,17 @@ mod metal_hardware_tests {
+         )
+         .expect("FrameInterp::make");
+ 
++        eprintln!("MetalFX native UI composition available: {}", interp.ui_enabled);
+         let mut retire = Vec::new();
+-        for frame in 0..2u32 {
++        let frames = if interp.ui_enabled { 6 } else { 4 };
++        for frame in 0..frames {
+             g.reset();
+             retire.clear();
+-            interp
++            let interpolated = interp
+                 .generate(
+                     &g.list,
+                     &FrameInterpInput {
++                        hudless: (frame >= 4).then_some(&scene),
+                         depth: &depth,
+                         vectors: &motion,
+                         picture: &picture,
+@@ -2878,20 +3103,28 @@ mod metal_hardware_tests {
+                         delta_time: 1.0 / 60.0,
+                         near: 0.1,
+                         far: 1000.0,
+-                        fov_degrees: 60.0,
++                        fov_radians: 60.0f32.to_radians(),
+                         aspect: 1.0,
+-                        reset: frame == 0,
++                        reset: frame == 2,
+                         depth_reversed: true,
+                     },
+                     &mut retire,
+                 )
+                 .expect("FrameInterp::generate");
+             g.execute_and_wait();
++            interp.check_encode().unwrap();
++            assert_eq!(interpolated, matches!(frame, 1 | 3 | 5));
+         }
+         retire.clear();
+ 
+         let (bytes, pitch, rows) = g.readback_tex(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         assert_eq!(rows, h);
++        let ui_at = (48 * pitch + 48 * 8) as usize;
++        let ui_red = f16_bits_to_f32(u16::from_le_bytes(bytes[ui_at..ui_at + 2].try_into().unwrap()));
++        if interp.ui_enabled {
++            eprintln!("MetalFX native UI square R={ui_red:.4}");
++            assert!((0.4..0.7).contains(&ui_red), "UI composite R={ui_red}");
++        }
+         let (nonzero, max_sum) = count_nonzero_rgba16f(&bytes, pitch, w, h);
+         eprintln!("larp M6 frame interp 128x128: nonzero={nonzero}/{}, max_sum={max_sum:.3}", w * h);
+         assert!(nonzero > (w * h / 2) as usize);
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index edf4b8c086fe2f83ea1b9663a69b1381ff49ac27..b2e91ad1063a0dce25b95061462426222c844e0a 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -165,8 +165,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
+     ASKED.store(budget.unwrap_or(0), Relaxed);
+ }
+ 
+-/// The pool budget to lower the title's to: the launch's own where it asked
+-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
++/// The requested pool budget wins. On UMA hosts with up to 16 GiB of system
++/// RAM the automatic target is 2560 MiB at reduced detail or 3584 MiB at
++/// full detail. On other hosts with under 10 GiB of adapter memory use a
+ /// third of the smaller of that and the process's current card budget,
+ /// else none (the title's stands). The classification is by the adapter's
+ /// physical memory, not the process budget (which moves with other
+@@ -177,16 +178,15 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
+ /// and the layer's own heaps; a third leaves that memory its room while
+ /// staying near the 2500 MB the setup guide recommends there.
+ /// [`lower_budget`] still only ever lowers.
+-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64, uma: bool) -> u64 {
++fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64, uma: bool, total_ram: u64, texture_drop: u32) -> u64 {
+     if asked != 0 {
+         return asked;
+     }
+-    // On unified-memory GPUs (e.g. 16 GiB Apple Silicon where `physical` is
+-    // ~10.67-11.84 GiB recommendedMaxWorkingSetSize while CPU+GPU share one
+-    // pool), keep at least 4096 MiB when `physical >= 10 GiB` so Series S's
+-    // native 3977 MiB working set stays intact (lowering below ~3.5 GiB at
+-    // full texture detail causes 10M+ refusals/min and CPU/residency stalls)
+-    // while still bounding Series X (~6 GiB) and 8 GiB Macs.
++    if uma && crate::cardmem::small_uma_ram(total_ram) {
++        // At full detail a smaller pool makes the title repeatedly retry loads.
++        return if texture_drop == 0 { 3584 << 20 } else { 2560 << 20 };
++    }
++    // Larger hosts and hosts without a RAM figure keep the adapter-based policy.
+     let gate = if uma && process_budget != 0 { physical.min(process_budget) } else { physical };
+     if gate == 0 || gate >= (10 << 30) {
+         return 0;
+@@ -247,7 +247,8 @@ fn lower_budget() {
+     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+     let (physical, uma) = crate::host::host().map_or((0, false), |h| (h.adapter_memory(), h.is_uma()));
+     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+-    let asked = auto_stream_budget(asked, process, physical, uma);
++    let total_ram = if uma { crate::host::physical_ram().map_or(0, |(_, total)| total) } else { 0 };
++    let asked = auto_stream_budget(asked, process, physical, uma, total_ram, crate::cardmem::texture_drop());
+     if asked == 0 {
+         return;
+     }
+@@ -1281,31 +1282,34 @@ mod tests {
+     #[test]
+     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+         const MIB: u64 = 1 << 20;
++        // An unknown system RAM figure uses the adapter-based policy below.
++        let old_policy = |asked, process, adapter, uma| auto_stream_budget(asked, process, adapter, uma, 0, 0);
++        assert_eq!(auto_stream_budget(0, 12 << 30, 12 << 30, true, 16 << 30, 1), 2560 * MIB);
++        assert_eq!(auto_stream_budget(0, 12 << 30, 12 << 30, true, 16 << 30, 0), 3584 * MIB);
++        assert_eq!(auto_stream_budget(0, 12 << 30, 12 << 30, true, 32 << 30, 1), 0);
++        assert_eq!(auto_stream_budget(2000 * MIB, 12 << 30, 12 << 30, true, 16 << 30, 1), 2000 * MIB);
+         // An asked-for budget always stands, whatever the card.
+-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
+-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
+-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 11 << 30, true), 2000 * MIB);
++        assert_eq!(old_policy(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
++        assert_eq!(old_policy(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
++        assert_eq!(old_policy(2000 * MIB, 8 << 30, 11 << 30, true), 2000 * MIB);
+         // No ask: a third of the smaller of process budget and the adapter's
+         // physical memory, gated on the physical size being under 10 GiB.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
+-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30, false), 2 << 30);
++        assert_eq!(old_policy(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
++        assert_eq!(old_policy(0, 6 << 30, 8 << 30, false), 2 << 30);
+         // A larger discrete adapter whose process budget currently sits below
+         // the gate (pressure, or a low --card-budget) is not a small card.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30, false), 0);
+-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30, false), 0);
+-        // A 16 GiB UMA host whose Metal working-set size is >= 10 GiB keeps a
+-        // 4096 MiB floor so Series S's native 3977 MiB pool does not thrash,
+-        // while still capping Series X (~6 GiB); an 8-10 GiB UMA host floors at
+-        // 2560 MiB; a 32 GiB+ UMA host (20 GiB budget) stays uncapped.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 10_922 * MIB, true), 4096 * MIB);
+-        assert_eq!(auto_stream_budget(0, 4 << 30, 9 << 30, true), 2560 * MIB);
+-        assert_eq!(auto_stream_budget(0, 20 << 30, 24 << 30, true), 0);
++        assert_eq!(old_policy(0, 8 << 30, 16 << 30, false), 0);
++        assert_eq!(old_policy(0, 4 << 30, 16 << 30, false), 0);
++        // When Windows cannot report system RAM the existing adapter floors still apply.
++        assert_eq!(old_policy(0, 8 << 30, 10_922 * MIB, true), 4096 * MIB);
++        assert_eq!(old_policy(0, 4 << 30, 9 << 30, true), 2560 * MIB);
++        assert_eq!(old_policy(0, 20 << 30, 24 << 30, true), 0);
+         // At and above the physical gate, and with either figure unknown,
+         // nothing is asked for.
+-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30, false), 0);
+-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30, false), 0);
+-        assert_eq!(auto_stream_budget(0, 0, 0, false), 0);
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 0, false), 0);
++        assert_eq!(old_policy(0, 10 << 30, 10 << 30, false), 0);
++        assert_eq!(old_policy(0, 16 << 30, 16 << 30, false), 0);
++        assert_eq!(old_policy(0, 0, 0, false), 0);
++        assert_eq!(old_policy(0, 8 << 30, 0, false), 0);
+     }
+ 
+     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index ad728047e27d2d22549e191f3a7258e3a40208f9..923ca6cb90675596ce674f29dcceaf109a23788c 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -62,10 +62,20 @@ struct Opt {
+ impl Opt {
+     /// The number this run writes, if any.
+     fn written(&self) -> Option<f64> {
+-        self.env
+-            .as_ref()
+-            .map(|e| e.1)
+-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
++        self.env.as_ref().map(|e| e.1).or_else(|| self.running.map(|i| self.def.choices[i].value))
++    }
++
++    fn scale_blocked(&self, value: Option<f64>, layer_answers: bool) -> bool {
++        self.def.key == "scaling_mode" && value.is_some_and(|v| v != 0.0) && !layer_answers
++    }
++
++    fn keep_title_scale(&self, value: Option<f64>) -> bool {
++        if self.def.key != "scaling_mode" || !self.scale_blocked(value, larp_gpu::dlss::answers_for_settings()) {
++            return false;
++        }
++        static FIRST: std::sync::Once = std::sync::Once::new();
++        FIRST.call_once(|| tracing::info!("settings: keeping the title's render scale while no layer upscaler answers"));
++        true
+     }
+ 
+     /// When a change takes effect in this run. One of the layer's own
+@@ -890,7 +900,14 @@ pub unsafe fn applying(block: *mut u8) {
+         let Some(was) = (unsafe { get(block, o.def.target) }) else {
+             continue;
+         };
+-        match o.written() {
++        let written = o.written();
++        if o.keep_title_scale(written) {
++            if first || o.title.is_none() {
++                o.title = Some(was);
++            }
++            continue;
++        }
++        match written {
+             None => o.title = Some(was),
+             Some(v) => {
+                 if first {
+@@ -991,9 +1008,9 @@ pub unsafe fn asking(manager: usize) {
+             continue;
+         };
+         o.running = pick;
+-        if o.def.target.in_block()
+-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+-        {
++        let value = o.written().or(o.title);
++        let value = if o.keep_title_scale(value) { o.title.filter(|&v| v == 0.0) } else { value };
++        if o.def.target.in_block() && let Some(v) = value {
+             // SAFETY: our copy, BLOCK_SIZE bytes.
+             unsafe { put(block, o.def.target, v) };
+             given.push(format!("{}={}", o.def.key, o.number(v)));
+@@ -1053,6 +1070,38 @@ mod tests {
+         Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
+     };
+ 
++    #[test]
++    fn every_saved_non_native_scale_requires_a_layer_upscaler() {
++        let def = SETTINGS.iter().find(|s| s.key == "scaling_mode").unwrap();
++        let opt = Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
++        for choice in def.choices {
++            assert_eq!(opt.scale_blocked(Some(choice.value), false), choice.value != 0.0, "{}", choice.text);
++            assert!(!opt.scale_blocked(Some(choice.value), true));
++        }
++        assert!(!opt.scale_blocked(None, false));
++    }
++
++    #[test]
++    #[ignore = "isolated settings process with LARP_UPSCALER=off"]
++    fn native_menu_saves_the_scale_without_queuing_a_fractional_reset() {
++        assert!(!larp_gpu::dlss::answers_for_settings());
++        let path = std::env::current_exe().unwrap().with_file_name(format!("larp-scale-menu-{}.ini", std::process::id()));
++        std::fs::write(&path, "").unwrap();
++        super::load(path.clone());
++        let mut guard = state();
++        let s = guard.as_mut().unwrap();
++        s.live = true;
++        let index = s.opts.iter().position(|o| o.def.key == "scaling_mode").unwrap();
++        let pick = parse(s.opts[index].def, "2/3").unwrap();
++        menu::change(s, index, pick);
++        assert_eq!(s.opts[index].wanted, pick);
++        assert!(s.opts[index].queued.is_none());
++        assert!(!super::QUEUED.load(std::sync::atomic::Ordering::Acquire));
++        drop(guard);
++        assert!(std::fs::read_to_string(&path).unwrap().contains("2/3"));
++        std::fs::remove_file(path).unwrap();
++    }
++
+     #[test]
+     fn output_size_parses_exact_and_shorthand_presets() {
+         let res = SETTINGS
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 4e41c3f47cf60a2375c5d4d864785367836a66b1..f31e129b96c43a39692313dc0bd6a8d9f3e3ccab 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -801,7 +801,14 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+         Err(e) => format!("not written to {} ({e})", s.path.display()),
+     };
+     let opt = &mut s.opts[o];
+-    let when = match opt.when(s.live) {
++    let change_when = opt.when(s.live);
++    let keep_scale = opt.keep_title_scale(to.map(|i| def.choices[i].value));
++    let when = match change_when {
++        _ if keep_scale => {
++            opt.running = to;
++            opt.queued = None;
++            "keeping the title's render scale".to_owned()
++        }
+         w @ (When::Now | When::Reset) if !def.target.in_block() => {
+             opt.running = to;
+             super::ours(def.target, to.map(|i| def.choices[i].value));
+@@ -830,6 +837,17 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+         was,
+         opt.text(to)
+     );
++    // A fractional field written while the layer answered is still present in
++    // the manager's block. Queue the original native value through its setter
++    // when a live upscaler change returns control to the title.
++    if def.target == Target::Upscaler && matches!(change_when, When::Now | When::Reset)
++        && !larp_gpu::dlss::answers_for_settings()
++        && let Some(scale) = s.opts.iter_mut().find(|o| o.def.key == "scaling_mode")
++        && scale.title == Some(0.0) && scale.keep_title_scale(scale.written())
++    {
++        scale.queued = Some(scale.running);
++        QUEUED.store(true, std::sync::atomic::Ordering::Release);
++    }
+ }
+ 
+ /// Words / characters of `text` in lines of at most `width` display columns.
+diff --git a/crates/larp-hle/tests/native_metal_scaling.rs b/crates/larp-hle/tests/native_metal_scaling.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0144b707168a758c8c38682f5925b4bfef096a2e
+--- /dev/null
++++ b/crates/larp-hle/tests/native_metal_scaling.rs
+@@ -0,0 +1,55 @@
++//! Exercise the settings hooks with a synthetic title block in a separate process.
++use larp_game::settings::{BLOCK_SIZE, SETTINGS, Target};
++use larp_hle::{console, dlss, dlssfg, settings};
++
++#[test]
++#[ignore = "run on victory-d3d12 with LARP_UPSCALER=off and LARP_FRAME_GENERATION=off"]
++fn saved_fractional_scales_leave_the_native_settings_block_at_title_scale() {
++    larp_core::logging::init();
++    assert!(!dlss::answers_for_settings());
++    let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").unwrap();
++    let Target::Field { at, .. } = scale.target else { panic!("scaling_mode must be a block field") };
++    let path = std::env::current_exe().unwrap().with_file_name(format!("larp-native-scale-{}.ini", std::process::id()));
++    for profile in [console::Console::SeriesS, console::Console::SeriesX] {
++        console::set(profile);
++        for fraction in scale.choices.iter().filter(|c| c.value != 0.0).map(|c| c.text) {
++            let saved = format!("scaling_mode = {fraction}\n");
++            std::fs::write(&path, &saved).unwrap();
++            settings::load(path.clone());
++            for title_value in [0i32, 3] {
++                let mut block = [0u8; BLOCK_SIZE];
++                block[at..at + 4].copy_from_slice(&title_value.to_le_bytes());
++                // SAFETY: this test owns the full writable block.
++                unsafe { settings::applying(block.as_mut_ptr()) };
++                let applied = i32::from_le_bytes(block[at..at + 4].try_into().unwrap());
++                assert_eq!(applied, title_value, "{profile:?} {fraction}");
++            }
++            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
++        }
++    }
++    std::fs::remove_file(path).unwrap();
++}
++
++#[test]
++#[ignore = "run on victory-d3d12 with MetalFX upscaling, MetalFX generation and LARP_FRAME_GENERATION=4x"]
++fn a_four_x_request_is_capped_by_the_live_metal_interpolator() {
++    assert_eq!(std::env::var("LARP_FRAME_GENERATION").as_deref(), Ok("4x"));
++    dlss::prepare_metalfx().expect("MetalFX on the host device");
++    dlssfg::prepare();
++    let path = std::env::current_exe().unwrap().with_file_name(format!("larp-fg-scale-{}.ini", std::process::id()));
++    std::fs::write(&path, "scaling_mode = 2/3\n").unwrap();
++    settings::load(path.clone());
++    std::fs::remove_file(path).unwrap();
++    assert!(dlss::answers_for_settings());
++    let Target::Field { at, .. } = SETTINGS.iter().find(|s| s.key == "scaling_mode").unwrap().target else {
++        panic!("scaling_mode must be a block field")
++    };
++    let mut block = [0u8; BLOCK_SIZE];
++    // SAFETY: this test owns the full writable block.
++    unsafe { settings::applying(block.as_mut_ptr()) };
++    assert_eq!(i32::from_le_bytes(block[at..at + 4].try_into().unwrap()), 2);
++    let (generator, limit) = dlssfg::offered().expect("generator chosen from the settings");
++    assert_eq!(generator, dlssfg::Generator::MetalFx);
++    assert_eq!(limit, 1);
++    assert_eq!(dlssfg::ask(3), 1); // 4x asks for three intermediate pictures.
++}
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 5645874584ee3e2d74601504e85c74a0bd125bcf..b2d955a7dfe30513449b9df49f6c9dad3083bc28 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -56,15 +56,15 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_DLSS_LOG` | `0`, `1` | `0` | For `1`, include NVIDIA NGX library log messages in `play.log` at info level (also works in ordinary release builds). |
+ | `LARP_MFG_UNLOCKER_DLL` | `<path>` | unset | Explicit path to an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`). Setting this alone enables loading even without `LARP_MFG_UNLOCKER=1` and warns if the path is missing. |
+ | `LARP_CVV` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in NVIDIA NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50; also toggleable in `F10` -> `nvapi_cvv`, applies on next start). |
+-| `LARP_UPSCALER` | `off`, `dlss`, `fsr`, `dittosr` (or `0`..`3`, in that order) | unset: DLSS where ready, else FSR where ready, else the title's own | What answers the title's upscaler (wins over `settings.ini`). `off`/`0` leaves the title's own upscaler unhooked. |
++| `LARP_UPSCALER` | `off`, `dlss`, `fsr`, `dittosr`, `metalfx` (or `0`..`4`), `metalfx-temporal`, `metalfx-spatial` | first available of DLSS, FSR, MetalFX, then the title's own | Overrides the upscaler in `settings.ini`. When the layer's upscaler is off or unavailable, the title supplies its render scale. Fractional `scaling_mode` overrides remain saved in the file. |
+ | `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33` .. `1.0` | `performance` (`0.5`) | Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: `native` 1, `ultra quality` 0.77, `quality` 0.667, `balanced` 0.58, `performance` 0.5, `ultra performance` 0.333 (any case). Wins over `upscaler_mode` in `settings.ini` (the `F10` row is then fixed). A value it cannot read is warned about in the log and not used. |
+ | `LARP_SHARPENING` | `off`, or `<0..1>` | `off` (`0`) | Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. |
+-| `LARP_FRAME_GENERATION` | `off`, `2x`..`6x` (or `0`..`6`) | `off` | Pictures generated between the title's frames: the numbers map `0` off, `1`/`2` → 2x, `3` → 3x, `4` → 4x, `5` → 5x, `6` → 6x. Needs DLSS, FSR or DittoSR upscaling (and see `LARP_FRAME_GENERATOR` for what generates them). |
++| `LARP_FRAME_GENERATION` | `off`, `2x`..`6x` (or `0`..`6`) | `off` | Pictures generated between the title's frames: the numbers map `0` off, `1`/`2` → 2x, `3` → 3x, `4` → 4x, `5` → 5x, `6` → 6x. MetalFX generates up to one intermediate picture (2x), including when 4x is requested. Needs a layer upscaler (and see `LARP_FRAME_GENERATOR` for what generates them). |
+ | `LARP_REFLEX` | `off`, `on`, `boost` | `on` | NVIDIA Reflex low-latency mode: the driver starts each frame's game tick as late as the card can take the frame; `boost` also holds the card at its highest clock. (Distinct from `LARP_REFLEX_SLEEP` below.) |
+ | `LARP_TEXTURE_DETAIL` | `full`, `1 level down`, `2 levels down` (or `0`, `1`, `2`) | `full` (`0`) | Streamed textures one or two levels coarser than the title asks for, at every distance — for a card whose memory fills. |
+ | `LARP_HUD_PLACEMENT` | `centered`, `screen edges` | `centered` | Experimental radar placement on native ultrawide output. |
+ | `LARP_HUD_SCALE` | `50%`, `75%`, `100%`, `125%`, `150%` | `100%` | Experimental radar size, anchored at the bottom left. |
+-| `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto` (or `1`..`4`, in that order) | unset: DLSS where it can generate, else FSR | What generates the frames between the title's (also the `F10` **Frame generator** row; the variable wins over it): NVIDIA DLSS frame generation, AMD FSR's, MVFG (the layer's own, any card) or DittoSR's. A generator named here is not replaced when it fails: frame generation then stays off for the run. |
++| `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto`, `metalfx` (or `1`..`5`, in that order) | unset: DLSS where it can generate, else FSR, then MetalFX | What generates the frames between the title's (also the `F10` **Frame generator** row; the variable wins over it): NVIDIA DLSS frame generation, AMD FSR's, MVFG (the layer's own, any card), DittoSR's, or Apple's MetalFX. A generator named here is not replaced when it fails: frame generation then stays off for the run. |
+ | `LARP_FG_HUDLESS` | `0`, `off`, `false`, `no` to disable | on | Frame generation excludes the title's interface (DLSS-G `HUDLess` / FSR `HUDLessColor`) by capturing the frame before the UI composite. Set to `0` only if that capture misbehaves; frame generation then works as before it existed. |
+ | `LARP_FG_PACE_MADE` | `0` to disable | on | Frame generation paces the shown frames from when the GPU has made the first generated one, not from the title's present. Before, the generated frame reached the screen a generation's GPU time late while the title's own frame kept its slot, so the gaps alternated short and long (judder at an even frame count). `0` restores the old timing. |
+ | `LARP_FG_BACKEND` | `ngx`, `streamline` | `ngx` | Backend of DLSS frame generation. `ngx` is larp's own path (Windows and Wine alike). `streamline` is opt-in: NVIDIA Streamline (`sl.interposer.dll` + `sl.dlss_g`/`sl.reflex`/`sl.pcl`/`sl.common`, `nvngx_dlssg.dll`) is loaded before the device, the direct queue and swap chain are made through its proxies, and DLSS-G generates and paces frames at each present; Reflex then goes through Streamline. Without it, nothing of Streamline is loaded (except when it is picked for `LARP_MFG_UNLOCKER`, see there; setting this variable, to `ngx` too, always wins over that pick). Anything missing: a warning and the plain present. |
+@@ -136,7 +136,13 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_OPT_RELEASE_HELD` | `0`/`off` to disable (takes effect on restart) | on | Skips contending on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and drops completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |
+ | `LARP_AUDIO_LOCK` | `1` to enable, `0`/`off` to disable | off | Locks APU heap pages (XMA input and rings) in the process's working set, up to 1 GiB, so a long session that has paged most of larp's committed memory out does not make a burst of new voices wait on those pages and miss the mixer's deadline. |
+ | `LARP_DXC_JOBS` | `<1..16>` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation in `apps/larp/build.rs`; large shaders (`>150 KiB`, e.g. `191ecaed66eea3b1`) remain serialized to bound peak compiler memory. |
++| `LARP_METALFX_JITTER` | `normal`, `negate`, `flipx`, `flipy` | `normal` | Changes the signs of the FFX jitter offsets passed to the MetalFX temporal scaler and frame interpolator. Offsets are in render pixels. |
++| `LARP_METALFX_FG_MV_SPACE` | `picture`, `render` | `picture` | Selects how MetalFX frame interpolation interprets motion scale. Picture space converts render-pixel displacement to full-resolution color pixels. Render space passes the original scale for comparison. |
++| `LARP_METALFX_FG_UI` | `1`, `on`, `true` | off | Uses a matching HUD-less scene and the title's composite for native MetalFX UI decomposition. Enable after checking UI alpha coverage. An opaque composite may cover the entire generated frame. Separate presentation planes are drawn by the presenter. |
++| `LARP_METALFX_AUTO_EXPOSURE` | `1`, `on`, `true` | off | Enable MetalFX temporal auto-exposure. The default accepts a title-supplied 1×1 R16Float exposure texture. On Apple M6 a single infinite HDR input pixel can black out the whole frame when auto-exposure is enabled. |
+ | `LARP_FSR_AUTO_EXPOSURE` | `0`, `off`, `false`, `no` to disable | title / FSR default | Experimental AMD FSR-only override: clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` when creating the FSR context. Unset preserves the title's flags. Ignored by DLSS and DittoSR. |
+ | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
+ | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache (up to 16,384 entries/thread) for canonicalized `(address, desc)` lookups in `resource::texture_at`, avoiding `PLACED_TEXTURES` mutex contention on repeated draws (`PLACED_TEXTURES` is append-only for process lifetime). Trades small per-thread RAM (~1 MiB worst case per recording thread) for lower lock contention; tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090 (not yet measured in isolation on native Windows D3D12, AMD, or Intel). |
+ | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
++
++On UMA hosts with up to 16 GiB of system RAM, the automatic stream budget is 2560 MiB at reduced texture detail and 3584 MiB at full detail. The automatic card budget is capped at 9/32 of system RAM (4608 MiB at 16 GiB). The OS budget and available-RAM limit can reduce it further. An explicit `--stream-budget` or `--card-budget` replaces its automatic target.

@@ -1,0 +1,1185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:57:02 +0800
+Subject: [PATCH 11/11] perf(macos-uma): port v1.3.0 incremental stage sweep,
+ concurrent dstorage reads (Wine Z: SSD fallback), and draw bounds fixes
+
+---
+ crates/larp-gpu/src/descriptor/stage.rs | 414 +++++++++++++++++++++---
+ crates/larp-gpu/src/draw.rs             | 128 +++++++-
+ crates/larp-gpu/src/host.rs             | 141 +++++++-
+ crates/larp-hle/src/modules/dstorage.rs | 261 ++++++++++++++-
+ 4 files changed, 877 insertions(+), 67 deletions(-)
+
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index b93689ea4b76995a98f6ac3253ae382e11ea0c71..f8a48f326f063d38f0c1f14fd536c42d08a57a43 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -124,7 +124,7 @@
+ 
+ use std::collections::{BTreeSet, HashMap, VecDeque};
+ use std::hash::{BuildHasherDefault, Hasher};
+-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
+ use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
+ use std::sync::{Arc, Mutex, OnceLock, Weak};
+ 
+@@ -427,6 +427,20 @@ struct Order {
+ static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+ 
+ impl Order {
++    /// Stamps and records `ended` under `ORDER`, returning any entries whose
++    /// stamp is already below every live list's serial.
++    fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
++        let stamp = self.serial;
++        for ended in ended {
++            count(match ended {
++                Ended::Kept(_) => N::EndedViews,
++                Ended::Set(_) => N::EndedSets,
++            });
++            self.ended.push_back((stamp, ended));
++        }
++        self.ready()
++    }
++
+     /// What may be given back now: what ended with a stamp below every
+     /// live list's serial (no list that could have found it is live).
+     fn ready(&mut self) -> Vec<Ended> {
+@@ -489,15 +503,7 @@ fn retire(ended: Ended) {
+ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
+     let ready = {
+         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+-        let stamp = order.serial;
+-        for ended in ended {
+-            count(match ended {
+-                Ended::Kept(_) => N::EndedViews,
+-                Ended::Set(_) => N::EndedSets,
+-            });
+-            order.ended.push_back((stamp, ended));
+-        }
+-        let ready = order.ready();
++        let ready = order.retire_batch(ended);
+         // (A list that stays live holds back everything that ends after
+         // it: said once.)
+         if order.ended.len() > WAITING_MOST {
+@@ -2131,6 +2137,83 @@ fn range(view: &View) -> Option<(u64, u64)> {
+     }
+ }
+ 
++/// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
++/// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
++/// entries into `retired` outside `e.kept` locks while synchronizing
++/// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
++#[cfg(test)]
++fn sweep_table_incremental(
++    table: &Table,
++    ranged: &Mutex<Option<Ranged<u32, u32>>>,
++    let_go: N,
++    cursor: &AtomicUsize,
++    now: u64,
++    retired: &mut Vec<Ended>,
++) -> usize {
++    sweep_table_incremental_with_idle(table, ranged, let_go, cursor, now, IDLE_FRAMES, retired)
++}
++
++fn sweep_table_incremental_with_idle(
++    table: &Table,
++    ranged: &Mutex<Option<Ranged<u32, u32>>>,
++    let_go: N,
++    cursor: &AtomicUsize,
++    now: u64,
++    idle_frames: u64,
++    retired: &mut Vec<Ended>,
++) -> usize {
++    let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
++    if alloc_count == 0 {
++        return 0;
++    }
++    let budget = alloc_count.div_ceil(4);
++    let start = cursor.load(Relaxed) % PAGES;
++    let mut swept = 0usize;
++    let mut next_cursor = start;
++    for offset in 0..PAGES {
++        let p = (start + offset) % PAGES;
++        next_cursor = (p + 1) % PAGES;
++        let Some(page) = table.0[p].get() else { continue };
++        for (n, e) in page.iter().enumerate() {
++            let used = e.used.load(Relaxed);
++            if used == 0 {
++                continue;
++            }
++            let key = e.key.load(Acquire);
++            if key != 0 && (used + idle_frames >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
++                continue;
++            }
++            if key != 0 {
++                moved_now();
++            }
++            // (Busy: a making; looked at again next time.)
++            let Ok(mut held) = e.kept.try_lock() else { continue };
++            if e.key.load(Acquire) != 0 {
++                continue;
++            }
++            e.used.store(0, Relaxed);
++            // Its key cleared, then its place: it answers no more, and
++            // ends.
++            e.view.store(std::ptr::null_mut(), Release);
++            if let Some(kept) = held.take() {
++                count(let_go);
++                if kept.range.is_some()
++                    && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
++                {
++                    ranged.remove((p * PAGE + n) as u32);
++                }
++                retired.push(Ended::Kept(kept));
++            }
++        }
++        swept += 1;
++        if swept >= budget {
++            break;
++        }
++    }
++    cursor.store(next_cursor, Relaxed);
++    swept
++}
++
+ /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
+ /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
+ /// the sets of threads that make views no more. Called before a submission
+@@ -2140,49 +2223,23 @@ pub(crate) fn sweep() {
+     let uma_tight = crate::host::uma_tight_pressure();
+     let sweep_frames = if uma_tight { 2 } else { SWEEP_FRAMES };
+     let idle_frames = if uma_tight { 2 } else { IDLE_FRAMES };
++    static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
++    static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
+     let frame = crate::frame::current();
+     let last = SWEPT.load(Relaxed);
+     if frame < last + sweep_frames || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+         return;
+     }
+     let now = frame + 1;
+-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+-        for (p, page) in table.0.iter().enumerate() {
+-            let Some(page) = page.get() else { continue };
+-            for (n, e) in page.iter().enumerate() {
+-                let used = e.used.load(Relaxed);
+-                if used == 0 {
+-                    continue;
+-                }
+-                let key = e.key.load(Acquire);
+-                if key != 0 && (used + idle_frames >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+-                    continue;
+-                }
+-                if key != 0 {
+-                    moved_now();
+-                }
+-                // (Busy: a making; looked at again next time.)
+-                let Ok(mut held) = e.kept.try_lock() else { continue };
+-                if e.key.load(Acquire) != 0 {
+-                    continue;
+-                }
+-                e.used.store(0, Relaxed);
+-                // Its key cleared, then its place: it answers no more, and
+-                // ends.
+-                e.view.store(std::ptr::null_mut(), Release);
+-                if let Some(kept) = held.take() {
+-                    count(let_go);
+-                    retire(Ended::Kept(kept));
+-                }
+-                // Under the entry's lock: a making of it inserts its range so.
+-                if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+-                    ranged.remove((p * PAGE + n) as u32);
+-                }
+-            }
+-        }
++    let mut retired: Vec<Ended> = Vec::new();
++    for (table, ranged, let_go, cursor) in [
++        (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
++        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
++    ] {
++        sweep_table_incremental_with_idle(table, ranged, let_go, cursor, now, idle_frames, &mut retired);
+     }
+     for shared in &SHARED {
+-        // (Retired and let go after the locks.)
++        // (Retired and let go after the locks, batched with table sweeps.)
+         let mut gone: Vec<Arc<Kept>> = Vec::new();
+         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
+         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+@@ -2199,10 +2256,14 @@ pub(crate) fn sweep() {
+             }
+             count_n(N::LetGoPlaced, gone.len() as u64);
+         }
+-        // Out of their map and its index, they end.
+-        retire_all(gone.into_iter().map(Ended::Kept));
++        // Out of their map and its index, move into `retired` before dropping `unindexed`
++        // so the last `Arc` ref stays alive until the batched `retire_all` below.
++        retired.extend(gone.into_iter().map(Ended::Kept));
+         drop(unindexed);
+     }
++    if !retired.is_empty() {
++        retire_all(retired);
++    }
+     // Threads that make views of per-frame memory no more: their sets end.
+     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+     for mine in mines {
+@@ -2566,3 +2627,262 @@ pub(crate) fn line(frames: f64) {
+     );
+     ways::line(frames);
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
++        Arc::new(Kept {
++            staged: Staged {
++                slot: 0,
++                index: 0,
++                resource: None,
++                #[cfg(feature = "diagnostics")]
++                why: 0,
++            },
++            view: View::Constant(0, 256),
++            key,
++            range,
++            stamp: 0,
++            met: AtomicBool::new(false),
++            resolved: None,
++            texture: None,
++            used: AtomicU64::new(0),
++        })
++    }
++
++    fn init_page(table: &Table, page_idx: usize) {
++        let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
++    }
++
++    fn put_entry(
++        table: &Table,
++        ranged: &Mutex<Option<Ranged<u32, u32>>>,
++        idx: u32,
++        used: u64,
++        key_val: u64,
++        range: Option<(u64, u64)>,
++    ) {
++        let e = table.entry(idx).expect("valid page index");
++        e.used.store(used, Relaxed);
++        e.key.store(key_val, Release);
++        if let Some((a, b)) = range {
++            ranged
++                .lock()
++                .unwrap()
++                .get_or_insert_with(Ranged::default)
++                .insert(idx, 1, a, b);
++        }
++        *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
++    }
++
++    #[test]
++    fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
++        let table = Table([const { OnceLock::new() }; PAGES]);
++        let ranged = Mutex::new(None);
++        let cursor = AtomicUsize::new(0);
++
++        // Empty table returns 0 and leaves cursor unchanged.
++        let mut retired = Vec::new();
++        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 0);
++        assert!(retired.is_empty());
++
++        // Sparse non-contiguous pages including the last page (`PAGES - 1`):
++        // 8 allocated pages -> 8.div_ceil(4) = 2 pages swept per call.
++        let pages = [0, 3, 7, 15, 31, 64, 512, PAGES - 1];
++        for &p in &pages {
++            init_page(&table, p);
++            let idx = (p * PAGE) as u32;
++            put_entry(&table, &ranged, idx, 10, 1, Some((0x1000 + p as u64 * 0x100, 0x1080 + p as u64 * 0x100)));
++        }
++
++        // 4 calls sweep 2 pages each = all 8 pages, wrapping cursor back to 0 after `PAGES - 1`.
++        let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
++        for (step, expected) in expected_batches.iter().enumerate() {
++            retired.clear();
++            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired);
++            assert_eq!(swept, 2, "step {step} swept wrong page count");
++            assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
++            for &p in expected {
++                let idx = (p * PAGE) as u32;
++                assert!(table.made(idx).unwrap().kept.lock().unwrap().is_none(), "page {p} not swept");
++            }
++        }
++        // After sweeping `PAGES - 1`, cursor wrapped cleanly to 0.
++        assert_eq!(cursor.load(Relaxed), 0);
++        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
++
++        // Repopulate page 0 and page 3: next sweep starts at 0 again and cleans them.
++        put_entry(&table, &ranged, 0, 10, 2, None);
++        put_entry(&table, &ranged, (3 * PAGE) as u32, 10, 2, None);
++        retired.clear();
++        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 2);
++        assert_eq!(retired.len(), 2);
++        assert_eq!(cursor.load(Relaxed), 4);
++    }
++
++    #[test]
++    fn sweep_skips_ranged_lock_when_range_none_and_batches_past_reaped_from() {
++        let table_a = Table([const { OnceLock::new() }; PAGES]);
++        let table_b = Table([const { OnceLock::new() }; PAGES]);
++        let ranged_a = Mutex::new(None);
++        let ranged_b = Mutex::new(None);
++        let cursor_a = AtomicUsize::new(0);
++        let cursor_b = AtomicUsize::new(0);
++
++        // 20 expired entries with `range == None` in `table_a`, and 20 in `table_b`.
++        for i in 0..20u32 {
++            put_entry(&table_a, &ranged_a, i, 10, 1, None);
++            put_entry(&table_b, &ranged_b, i, 10, 1, None);
++        }
++
++        // Hold `ranged_a` across `sweep_table_incremental`: proves `range.is_none()` entries
++        // do NOT attempt to acquire `ranged.lock()`.
++        let _ranged_guard = ranged_a.lock().unwrap();
++        let mut retired = Vec::new();
++        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, &mut retired), 1);
++        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, &mut retired), 1);
++        drop(_ranged_guard);
++
++        assert_eq!(retired.len(), 40);
++        assert!(retired.len() >= REAPED_FROM);
++
++        // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec >= REAPED_FROM.
++        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
++        // While a live list exists, the batch waits together.
++        order.live.insert(5);
++        let ready_while_live = order.retire_batch(retired);
++        assert!(ready_while_live.is_empty());
++        assert_eq!(order.ended.len(), 40);
++
++        // When the live list ends, all 40 become ready as one batch >= REAPED_FROM.
++        order.live.remove(&5);
++        let ready = order.ready();
++        assert_eq!(ready.len(), 40);
++        assert!(ready.len() >= REAPED_FROM);
++    }
++
++    #[test]
++    #[ignore = "manual release benchmark"]
++    fn benchmark_stage_incremental_sweep() {
++        use std::hint::black_box;
++        use std::time::Instant;
++
++        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
++            samples.sort_unstable();
++            let pick = |pct: usize| -> f64 {
++                let idx = (samples.len() - 1) * pct / 100;
++                samples[idx] as f64 / 1000.0
++            };
++            (pick(50), pick(95), pick(99))
++        }
++
++        const ALLOC_PAGES: usize = 32;
++        const EXPIRED_PER_PAGE: usize = 8;
++        const ROUNDS: usize = 128;
++
++        // Baseline: full-table sweep + per-entry Order::retire_batch + unconditional ranged.lock().
++        let old_table = Table([const { OnceLock::new() }; PAGES]);
++        let old_ranged = Mutex::new(None);
++        for p in 0..ALLOC_PAGES {
++            init_page(&old_table, p);
++        }
++        let old_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
++        let mut old_samples = Vec::with_capacity(ROUNDS);
++        let mut old_allocs = 0usize;
++        let mut old_bytes = 0usize;
++        let mut old_max_pages = 0usize;
++        let mut old_max_retired = 0usize;
++
++        for round in 0..ROUNDS {
++            for p in 0..ALLOC_PAGES {
++                for j in 0..EXPIRED_PER_PAGE {
++                    let idx = (p * PAGE + j) as u32;
++                    put_entry(&old_table, &old_ranged, idx, 10, (round as u64) + 1, None);
++                }
++            }
++            let t0 = Instant::now();
++            let mut swept_pages = 0usize;
++            let mut retired_n = 0usize;
++            for (p, page) in old_table.0.iter().enumerate() {
++                let Some(page) = page.get() else { continue };
++                swept_pages += 1;
++                for (n, e) in page.iter().enumerate() {
++                    let used = e.used.load(Relaxed);
++                    if used == 0 {
++                        continue;
++                    }
++                    let key = e.key.load(Acquire);
++                    if key != 0 && (used + IDLE_FRAMES >= 100 || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
++                        continue;
++                    }
++                    let Ok(mut held) = e.kept.try_lock() else { continue };
++                    if e.key.load(Acquire) != 0 {
++                        continue;
++                    }
++                    e.used.store(0, Relaxed);
++                    e.view.store(std::ptr::null_mut(), Release);
++                    if let Some(kept) = held.take() {
++                        let ready = old_order.lock().unwrap().retire_batch(std::iter::once(Ended::Kept(kept)));
++                        old_allocs += 1;
++                        old_bytes += ready.capacity() * std::mem::size_of::<Ended>();
++                        retired_n += 1;
++                        black_box(ready);
++                    }
++                    if let Some(ranged) = old_ranged.lock().unwrap().as_mut() {
++                        ranged.remove((p * PAGE + n) as u32);
++                    }
++                }
++            }
++            old_max_pages = old_max_pages.max(swept_pages);
++            old_max_retired = old_max_retired.max(retired_n);
++            old_samples.push(t0.elapsed().as_nanos() as u64);
++        }
++
++        // Patched: quarter-page incremental sweep + batched Order::retire_batch.
++        let new_table = Table([const { OnceLock::new() }; PAGES]);
++        let new_ranged = Mutex::new(None);
++        for p in 0..ALLOC_PAGES {
++            init_page(&new_table, p);
++        }
++        let cursor = AtomicUsize::new(0);
++        let new_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
++        let mut new_samples = Vec::with_capacity(ROUNDS);
++        let mut new_allocs = 0usize;
++        let mut new_bytes = 0usize;
++        let mut new_max_pages = 0usize;
++        let mut new_max_retired = 0usize;
++        let mut retired = Vec::with_capacity(ALLOC_PAGES * EXPIRED_PER_PAGE);
++
++        for round in 0..ROUNDS {
++            for p in 0..ALLOC_PAGES {
++                for j in 0..EXPIRED_PER_PAGE {
++                    let idx = (p * PAGE + j) as u32;
++                    put_entry(&new_table, &new_ranged, idx, 10, (round as u64) + 1, None);
++                }
++            }
++            let t0 = Instant::now();
++            retired.clear();
++            let swept_pages = sweep_table_incremental(&new_table, &new_ranged, N::LetGo, &cursor, 100, &mut retired);
++            let retired_n = retired.len();
++            if !retired.is_empty() {
++                let ready = new_order.lock().unwrap().retire_batch(retired.drain(..));
++                new_allocs += 1;
++                new_bytes += ready.capacity() * std::mem::size_of::<Ended>();
++                black_box(ready);
++            }
++            new_max_pages = new_max_pages.max(swept_pages);
++            new_max_retired = new_max_retired.max(retired_n);
++            new_samples.push(t0.elapsed().as_nanos() as u64);
++        }
++
++        let (op50, op95, op99) = percentiles_us(&mut old_samples);
++        let (np50, np95, np99) = percentiles_us(&mut new_samples);
++        println!(
++            "synthetic_ab_stage_sweep ({ROUNDS} rounds, {ALLOC_PAGES} alloc pages x {EXPIRED_PER_PAGE} expired): \
++             old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
++             new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 8db2d45584fd24703445fec12da3e35fb1385445..5397f85696d862defbf054abe4d46d21de70f6c8 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2156,6 +2156,57 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
+         .count();
+     first..new.len() - tail
+ }
++#[cfg(test)]
++mod names_the_same_tests {
++    use super::{OWED, names_the_same, sized_for};
++    use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
++
++    fn entry(k: u32, class: u32) -> u32 {
++        k | class << CLASS_SHIFT
++    }
++
++    #[test]
++    fn the_same_entries_with_a_record_each_carry() {
++        let now = [entry(0, SRV), entry(1, SRV), entry(4, UAV), entry(7, CBV)];
++        // (The list before keeps its entries' other bits: they are not the shape.)
++        let before =
++            [entry(0, SRV) | OWED, entry(1, SRV), entry(4, UAV) | 1 << 30, entry(7, CBV)];
++        assert!(names_the_same(&now, &before, 4));
++        assert!(names_the_same(&[], &[], 0));
++    }
++
++    #[test]
++    fn another_index_class_or_length_does_not_carry() {
++        let now = [entry(0, SRV), entry(1, SRV)];
++        assert!(!names_the_same(&now, &[entry(0, SRV), entry(2, SRV)], 2));
++        assert!(!names_the_same(&now, &[entry(0, SRV), entry(1, UAV)], 2));
++        assert!(!names_the_same(&now, &[entry(0, SRV)], 2));
++    }
++
++    /// Issue 3844: seven entries and seven before them, with six records,
++    /// was built from the list before and wrote a seventh record.
++    #[test]
++    fn a_list_before_short_of_records_does_not_carry() {
++        let now: Vec<u32> = (0..7).map(|k| entry(k, SRV)).collect();
++        assert!(!names_the_same(&now, &now, 6));
++        assert!(!names_the_same(&now, &now, 8));
++        assert!(names_the_same(&now, &now, 7));
++    }
++
++    /// The words and the places are read and written by an entry's index
++    /// in the same build: a list before whose sizes are not a whole build's
++    /// for the table does not carry either.
++    #[test]
++    fn words_or_places_of_another_size_do_not_carry() {
++        assert!(sized_for(7, 7, 7));
++        assert!(sized_for(0, 1, 1));
++        assert!(!sized_for(7, 6, 6));
++        assert!(!sized_for(7, 8, 8));
++        assert!(!sized_for(7, 7, 6));
++        assert!(!sized_for(0, 0, 0));
++    }
++}
++
+ #[cfg(test)]
+ mod constant_span_tests {
+     use super::{State, constant_span};
+@@ -2244,6 +2295,39 @@ fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
+     rects.checked_mul(factor)?.checked_mul(stride)
+ }
+ 
++/// Whether a list can be built from the list before it ([`State::stand`]):
++/// the layout, read now, names the same entries in the same order (each
++/// its index and class), and the list before holds a record for each. The
++/// last is the list's own invariant, and a list that breaks it is built
++/// whole: a build from it would read and write records it does not have.
++fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
++    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
++    entries.len() == before.len()
++        && records == entries.len()
++        && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
++}
++
++/// Whether the words of the list before, and the places of their entries,
++/// are sized as a whole build sizes them for a table of `count` slots (a
++/// word and a place for each slot, one of each for an empty table). A build
++/// from the list before reads and writes both by an entry's index, so a
++/// list whose sizes are others is built whole, as one short of records is.
++fn sized_for(count: u32, words: usize, at: usize) -> bool {
++    words == count.max(1) as usize && at == words
++}
++
++/// Whether the vertex range `[first, first + count)` fits a buffer of `size`
++/// bytes at `stride` bytes per vertex. The sum is taken in u64: added in u32,
++/// `first + count` wraps, and a wrapped range would hand the GPU a tiny
++/// vertex span for a huge draw.
++fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
++    let last = u64::from(first) + u64::from(count);
++    match last.checked_mul(stride) {
++        Some(len) => len <= size,
++        None => false,
++    }
++}
++
+ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
+     let slot = slot as usize;
+     if roots.len() <= slot {
+@@ -5673,11 +5757,25 @@ impl State {
+             built.entries.clear();
+             built.bytes.clear();
+             let count = tablefill::entries(described, &mut built.entries)?;
+-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
++            if from_before
++                && built.entries.len() == built.before.len()
++                && (built.records.len() != built.entries.len()
++                    || !sized_for(count, built.words.len(), built.at.len()))
++            {
++                // (Issue 3844: such a build wrote a record past the end.)
++                once!(
++                    entries = built.entries.len(),
++                    records = built.records.len(),
++                    words = built.words.len(),
++                    at = built.at.len(),
++                    count,
++                    "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
++                );
++            }
+             let from_before = from_before
+                 && count == built.count
+-                && built.entries.len() == built.before.len()
+-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
++                && names_the_same(&built.entries, &built.before, built.records.len())
++                && sized_for(count, built.words.len(), built.at.len());
+             if !from_before {
+                 built.words.clear();
+                 built.words.resize(count.max(1) as usize, host.title_null());
+@@ -6805,7 +6903,7 @@ impl State {
+             }
+             if v.address == 0
+                 || stride == 0
+-                || u64::from(first + count) * stride > u64::from(v.size)
++                || !vertices_fit(first, count, stride, u64::from(v.size))
+                 || crate::shadow::find(from, vertex_len).is_none()
+             {
+                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
+@@ -8098,6 +8196,28 @@ mod tests {
+         assert!(scratch > u64::from(u32::MAX));
+     }
+ 
++    /// The range guard's `first + count` is added in u32: a near-max `first`
++    /// plus a small `count` wraps to a small range, so the guard passes and
++    /// the GPU is handed a tiny vertex span for a draw whose vertices are at
++    /// the end of the buffer. The helper must add in u64 and refuse.
++    #[test]
++    fn rectangles_vertices_fit_refuses_wrapping_range() {
++        // Pre-fix, `first + count` wraps to 0x10, `0x10 * 4 = 64 <= 4096`,
++        // so the u32 sum passed the guard.
++        let (first, count, stride, size) = (0xFFFF_FFF0u32, 0x20u32, 4u64, 4096u64);
++        assert_eq!(
++            u64::from(first.wrapping_add(count)) * stride,
++            64,
++            "the pre-fix wrapped product must fit the buffer"
++        );
++        assert!(
++            !vertices_fit(first, count, stride, size),
++            "a range that wraps in u32 must be refused, not drawn"
++        );
++        // A well-formed draw keeps passing: no behavior change in range.
++        assert!(vertices_fit(100, 300, 16, 6400));
++    }
++
+     #[test]
+     fn forgetting_a_heap_drops_only_that_heaps_picks() {
+         let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index bbd67ae476eba055778137b3911ed7286cb68e01..84d39afec2f0c31bcc80574df2579c6917b4ee12 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -10201,11 +10201,11 @@ impl Host {
+     /// back has finished ([`FINISHED`]).
+     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+         late_threads();
++        self.sweep(true);
+         let active = enter_submit_guard();
+         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+         let was_working = working(true);
+         submitting(1, 1);
+-        self.sweep(&mut submitted, true);
+         let number = active.advance_started();
+         crate::queues::submitted(crate::queues::GRAPHICS);
+         self.object_send(number);
+@@ -10254,10 +10254,10 @@ impl Host {
+         number
+     }
+ 
+-    /// Runs [`sweep`] under the submission lock (`_submitted`) before a
+-    /// submission counts as started: immediately when no flights are in the
+-    /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
+-    fn sweep(&self, _submitted: &mut [u64; 2], late: bool) {
++    /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
++    /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
++    /// while flights stay in the air.
++    fn sweep(&self, late: bool) {
+         tick();
+         let behind = late && flying();
+         // Before this submission counts as started: what the sweep lets go
+@@ -10269,6 +10269,7 @@ impl Host {
+         // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
+         // retirement (`retire_release`).
+         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+         let now = now_ms();
+         let last = SWEPT.load(Ordering::Relaxed);
+         let due = if self.is_uma() {
+@@ -10276,7 +10277,7 @@ impl Host {
+         } else {
+             should_sweep_before_submit(behind, now, last)
+         };
+-        if due {
++        if due && let Some(_guard) = try_enter_sweep(&SWEEPING) {
+             sweep();
+             SWEPT.store(now_ms(), Ordering::Relaxed);
+         }
+@@ -10311,7 +10312,6 @@ impl Host {
+         queue: usize,
+         after: [u64; 2],
+     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+-        let active = enter_submit_guard();
+         let queue = if late { queue } else { crate::queues::GRAPHICS };
+         // Diagnostics, with the fed heap's check: the lists' host queue,
+         // for its lines (`crate::heapfeed::Reads::check`).
+@@ -10319,6 +10319,10 @@ impl Host {
+         let _fed = crate::heapfeed::Submitting::to(queue);
+         // The profiler's zones of the stages from here to the return.
+         let _zones = crate::submitzones::submission();
++        crate::submitzones::to(crate::submitzones::Place::Sweep);
++        self.sweep(late);
++        crate::submitzones::to(crate::submitzones::Place::Lock);
++        let active = enter_submit_guard();
+         #[cfg(feature = "diagnostics")]
+         let called = std::time::Instant::now();
+         #[cfg(feature = "diagnostics")]
+@@ -10357,8 +10361,6 @@ impl Host {
+                 self.settle(&mut submitted, why);
+             }
+         }
+-        crate::submitzones::to(crate::submitzones::Place::Sweep);
+-        self.sweep(&mut submitted, late);
+         crate::submitzones::to(crate::submitzones::Place::Begin);
+         let behind = late && flying();
+         // The slots that waited for a texture's host copy, before the
+@@ -14963,6 +14965,22 @@ mod present_back_transitions_tests {
+     }
+ }
+ 
++fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
++    if flag.swap(true, Ordering::Acquire) {
++        None
++    } else {
++        Some(SweepGuard(flag))
++    }
++}
++
++struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
++
++impl Drop for SweepGuard<'_> {
++    fn drop(&mut self) {
++        self.0.store(false, Ordering::Release);
++    }
++}
++
+ #[cfg(test)]
+ mod execute_own_retirement_tests {
+     use std::collections::BTreeSet;
+@@ -15985,6 +16003,111 @@ mod execute_own_retirement_tests {
+         assert!(should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS + 1, 100));
+     }
+ 
++    #[test]
++    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
++        let flag = AtomicBool::new(false);
++        {
++            let first = try_enter_sweep(&flag);
++            assert!(first.is_some());
++            assert!(flag.load(Ordering::Acquire));
++            // Concurrent second sweep skips non-blocking rather than stalling.
++            assert!(try_enter_sweep(&flag).is_none());
++        }
++        assert!(!flag.load(Ordering::Acquire));
++
++        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            let _guard = try_enter_sweep(&flag).expect("flag should be free");
++            panic!("simulated panic in sweep");
++        }));
++        assert!(panicked.is_err());
++        assert!(!flag.load(Ordering::Acquire));
++        assert!(try_enter_sweep(&flag).is_some());
++    }
++
++    #[test]
++    #[ignore = "manual release benchmark"]
++    fn benchmark_submit_lock_narrowing() {
++        use std::hint::black_box;
++        use std::sync::{Barrier, Mutex};
++        use std::time::{Duration, Instant};
++
++        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
++            samples.sort_unstable();
++            let pick = |pct: usize| -> f64 {
++                let idx = (samples.len() - 1) * pct / 100;
++                samples[idx] as f64 / 1000.0
++            };
++            (pick(50), pick(95), pick(99))
++        }
++
++        const ROUNDS: usize = 120;
++        let mut old_samples = Vec::with_capacity(ROUNDS);
++        let mut new_samples = Vec::with_capacity(ROUNDS);
++        let mut skipped_reentries = 0usize;
++
++        // Baseline: sweep runs while holding `submitted.lock()`.
++        for _ in 0..ROUNDS {
++            let submitted = Arc::new(Mutex::new(0usize));
++            let entered = Arc::new(Barrier::new(2));
++            let sweeper = {
++                let submitted = Arc::clone(&submitted);
++                let entered = Arc::clone(&entered);
++                std::thread::spawn(move || {
++                    let _g = submitted.lock().unwrap();
++                    entered.wait();
++                    std::thread::sleep(Duration::from_micros(200));
++                })
++            };
++            entered.wait();
++            let t0 = Instant::now();
++            let mut s = submitted.lock().unwrap();
++            *s += 1;
++            black_box(*s);
++            drop(s);
++            old_samples.push(t0.elapsed().as_nanos() as u64);
++            sweeper.join().unwrap();
++        }
++
++        // Patched: sweep runs outside `submitted.lock()` behind `try_enter_sweep`.
++        for _ in 0..ROUNDS {
++            let submitted = Arc::new(Mutex::new(0usize));
++            let sweeping = Arc::new(AtomicBool::new(false));
++            let entered = Arc::new(Barrier::new(2));
++            let done = Arc::new(Barrier::new(2));
++            let sweeper = {
++                let sweeping = Arc::clone(&sweeping);
++                let entered = Arc::clone(&entered);
++                let done = Arc::clone(&done);
++                std::thread::spawn(move || {
++                    let _guard = try_enter_sweep(&sweeping).expect("sweep flag free");
++                    entered.wait();
++                    std::thread::sleep(Duration::from_micros(200));
++                    done.wait();
++                })
++            };
++            entered.wait();
++            if try_enter_sweep(&sweeping).is_none() {
++                skipped_reentries += 1;
++            }
++            let t0 = Instant::now();
++            let mut s = submitted.lock().unwrap();
++            *s += 1;
++            black_box(*s);
++            drop(s);
++            new_samples.push(t0.elapsed().as_nanos() as u64);
++            done.wait();
++            sweeper.join().unwrap();
++        }
++
++        let (op50, op95, op99) = percentiles_us(&mut old_samples);
++        let (np50, np95, np99) = percentiles_us(&mut new_samples);
++        println!(
++            "synthetic_ab_submit_lock_narrowing ({ROUNDS} rounds, 200us simulated sweep): \
++             old_hold_lock p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs=0 bytes=0 | \
++             new_outside_lock p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs=0 bytes=0 skipped_reentries={skipped_reentries}"
++        );
++    }
++
+     #[test]
+     fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
+         let _state = StateGuard::enter(80, 80);
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 584ca0029217ae3a98a0bc48a2617005eb8e2aa2..954da82c3e93cc3877127cf6c24d042fb4beceac 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -27,7 +27,7 @@ use std::borrow::Cow;
+ use std::collections::{BTreeMap, HashMap, VecDeque};
+ use std::ffi::{CStr, c_char, c_void};
+ use std::os::windows::fs::FileExt;
+-use std::os::windows::io::FromRawHandle;
++use std::os::windows::io::{AsRawHandle, FromRawHandle};
+ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+ 
+@@ -154,11 +154,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
+         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
+         return from_win32(&error);
+     }
+-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
+     // SAFETY: a handle we just opened and nobody else owns.
+     let file = unsafe { std::fs::File::from_raw_handle(handle) };
++    let seeks = seek_penalty(&file);
++    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
+     let id = store::FileId::of(&name, &file);
+-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
++    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+     put(out, file)
+ }
+ 
+@@ -284,11 +285,139 @@ static FACTORY_VTABLE: Methods<16> = Methods([
+ 
+ struct File {
+     file: std::fs::File,
++    /// Handles the workers read through, reopened from `file` and given
++    /// back after each read. A synchronous handle runs one read at a time,
++    /// so workers sharing `file` would wait for each other's reads.
++    readers: Mutex<Vec<std::fs::File>>,
++    /// No more handles are opened: `file` is on a drive that seeks (or one
++    /// the host can't tell), or the host refused to reopen it. Reads that
++    /// find `readers` empty go through `file`, one at a time as before.
++    no_readers: AtomicBool,
+     /// What the decoded-result store knows it by (`None`: its size and
+     /// time could not be read; nothing of it is stored).
+     id: Option<store::FileId>,
+ }
+ 
++impl File {
++    /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
++    /// host can't tell). Reads go side by side only where it's known not to.
++    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
++        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
++    }
++
++    /// A handle of its own for one read: a returned one, else `file`
++    /// reopened (`None` if the host refuses; read through `file` then).
++    fn reader(&self) -> Option<std::fs::File> {
++        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
++            return Some(reader);
++        }
++        if self.no_readers.load(Ordering::Relaxed) {
++            return None;
++        }
++        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
++        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
++        const GENERIC_READ: u32 = 0x8000_0000;
++        // SAFETY: `file` is an open handle; the new one is ours alone.
++        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
++        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
++            if !self.no_readers.swap(true, Ordering::Relaxed) {
++                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: reopening a file failed");
++            }
++            return None;
++        }
++        // SAFETY: a handle we just opened and nobody else owns.
++        Some(unsafe { std::fs::File::from_raw_handle(handle) })
++    }
++}
++
++/// Whether we run under Wine (`ntdll.dll` exports `wine_get_version`).
++fn on_wine() -> bool {
++    static WINE: OnceLock<bool> = OnceLock::new();
++    *WINE.get_or_init(|| {
++        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
++        // SAFETY: `ntdll.dll` is always loaded; both literals are NUL-terminated.
++        unsafe {
++            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
++            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
++        }
++    })
++}
++
++/// Whether the drive under `file` pays for seeks (a spinning disk), where
++/// reads side by side could cost more seeks than they save. `None` if the
++/// host can't tell.
++fn seek_penalty(file: &std::fs::File) -> Option<bool> {
++    if std::env::var("LARP_DSTORAGE_SERIAL_READ").is_ok_and(|v| v == "1") {
++        return Some(true);
++    }
++    if let Some(seeks) = query_windows_seek_penalty(file) {
++        return Some(seeks);
++    }
++    // Under Wine, POSIX-mapped drives (`Z:\Volumes\...` on macOS/Linux) have no
++    // Windows `\\?\Volume{...}` block device for `IOCTL_STORAGE_QUERY_PROPERTY`,
++    // so `query_windows_seek_penalty` returns `None`. Default to non-seeking
++    // SSD concurrency on Wine (opt out via `LARP_DSTORAGE_SERIAL_READ=1`).
++    on_wine().then_some(false)
++}
++
++fn query_windows_seek_penalty(file: &std::fs::File) -> Option<bool> {
++    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
++    use windows_sys::Win32::Storage::FileSystem::{
++        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
++    };
++    use windows_sys::Win32::System::IO::DeviceIoControl;
++    use windows_sys::Win32::System::Ioctl::{
++        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
++        StorageDeviceSeekPenaltyProperty,
++    };
++    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
++    let mut path = vec![0u16; 512];
++    loop {
++        // SAFETY: `path` holds `path.len()` characters.
++        let n = unsafe {
++            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
++        } as usize;
++        match n {
++            0 => return None,
++            n if n >= path.len() => path.resize(n + 1, 0),
++            n => break path.truncate(n),
++        }
++    }
++    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
++    path.truncate(end);
++    path.push(0);
++    // SAFETY: a NUL-terminated path; no access is asked, only queries.
++    let handle = unsafe {
++        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
++    };
++    if handle == INVALID_HANDLE_VALUE {
++        return None;
++    }
++    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
++    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
++    let query = STORAGE_PROPERTY_QUERY {
++        PropertyId: StorageDeviceSeekPenaltyProperty,
++        QueryType: PropertyStandardQuery,
++        AdditionalParameters: [0],
++    };
++    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
++    let mut size = 0u32;
++    // SAFETY: both buffers are the sizes passed; the call is synchronous.
++    let ok = unsafe {
++        DeviceIoControl(
++            volume.as_raw_handle(),
++            IOCTL_STORAGE_QUERY_PROPERTY,
++            (&raw const query).cast(),
++            size_of_val(&query) as u32,
++            (&raw mut answer).cast(),
++            size_of_val(&answer) as u32,
++            &mut size,
++            std::ptr::null_mut(),
++        )
++    };
++    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
++}
++
+ static FILE_VTABLE: Methods<8> = Methods([
+     missing::<0> as *const (),
+     add_ref_instance::<File> as *const (),
+@@ -1319,11 +1448,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+         return Ok(());
+     }
+     // SAFETY: a file object we created; the title keeps it open.
+-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
+-        .state
+-        .file;
++    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
++    let reader = state.reader();
++    let file = reader.as_ref().unwrap_or(&state.file);
+     let mut done = 0;
+-    loop {
++    let read = loop {
+         if done == out.len() {
+             break Ok(());
+         }
+@@ -1332,7 +1461,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+             Ok(n) => done += n,
+             Err(error) => break Err(from_win32(&error)),
+         }
++    };
++    if let Some(reader) = reader {
++        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+     }
++    read
+ }
+ 
+ /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
+@@ -1441,6 +1574,120 @@ mod queue_tests {
+         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+     }
+ 
++    /// Workers reading one file at once each read through a handle of
++    /// their own, which is kept for the next read.
++    #[test]
++    fn concurrent_reads_of_a_file_take_handles_of_their_own() {
++        let path = std::env::temp_dir().join(format!("larp-dstorage-readers-{}", std::process::id()));
++        let bytes: Vec<u8> = (0..64u8).collect();
++        std::fs::write(&path, &bytes).unwrap();
++        let state = File {
++            file: std::fs::File::open(&path).unwrap(),
++            readers: Mutex::new(Vec::new()),
++            no_readers: AtomicBool::new(false),
++            id: None,
++        };
++        let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
++        let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
++        assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
++        // Each its own file object (a duplicated handle would share one, and
++        // its reads would still wait for each other): positions are apart.
++        use std::io::Seek;
++        a.seek(std::io::SeekFrom::Start(9)).unwrap();
++        assert_eq!(b.stream_position().unwrap(), 0);
++        state.readers.lock().unwrap().extend([a, b]);
++
++        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
++        let request = Request {
++            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
++            source: file.cast_const(), offset: 40, source_size: 16, intermediate_size: 0, tag: 0,
++            name: std::ptr::null(),
++        };
++        let mut out = [0u8; 16];
++        assert_eq!(read_from(&request, &mut out), Ok(()));
++        assert_eq!(out[..], bytes[40..56]);
++        let mut past = [0u8; 32];
++        assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
++        // SAFETY: created above and not shared.
++        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len(), 2);
++        release::<File>(file.cast());
++        std::fs::remove_file(&path).unwrap();
++    }
++
++    /// Only a drive known not to seek reads side by side: one that seeks,
++    /// or one the host can't tell, keeps reading through its one handle.
++    #[test]
++    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
++        let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
++        let bytes: Vec<u8> = (0..64u8).collect();
++        std::fs::write(&path, &bytes).unwrap();
++        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
++            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
++            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
++            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
++            let request = Request {
++                options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
++                source: file.cast_const(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
++                name: std::ptr::null(),
++            };
++            let mut out = [0u8; 16];
++            assert_eq!(read_from(&request, &mut out), Ok(()));
++            assert_eq!(out[..], bytes[8..24]);
++            // A reopened handle is kept for the next read; none is opened otherwise.
++            // SAFETY: created above and not shared.
++            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
++            assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
++            release::<File>(file.cast());
++        }
++
++        // The real query, through `open_file`: the file starts the way
++        // `File::new` says for whatever this drive answers.
++        use std::os::windows::ffi::OsStrExt;
++        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
++        let mut raw = std::ptr::null_mut();
++        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
++        // SAFETY: just created and not shared.
++        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
++        assert_eq!(state.no_readers.load(Ordering::Relaxed), seek_penalty(&state.file) != Some(false));
++        release::<File>(raw.cast());
++        std::fs::remove_file(&path).unwrap();
++    }
++
++    /// A file the host refuses to reopen (here: held without sharing)
++    /// stops trying and reads through its own handle, to the end and past.
++    #[test]
++    fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
++        use std::os::windows::fs::OpenOptionsExt;
++        let path = std::env::temp_dir().join(format!("larp-dstorage-unshared-{}", std::process::id()));
++        let bytes: Vec<u8> = (0..64u8).collect();
++        std::fs::write(&path, &bytes).unwrap();
++        let state = File {
++            file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
++            readers: Mutex::new(Vec::new()),
++            no_readers: AtomicBool::new(false),
++            id: None,
++        };
++        assert!(state.reader().is_none());
++        assert!(state.no_readers.load(Ordering::Relaxed));
++
++        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
++        let request = |offset| Request {
++            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
++            source: file.cast_const(), offset, source_size: 16, intermediate_size: 0, tag: 0,
++            name: std::ptr::null(),
++        };
++        for _ in 0..2 {
++            let mut out = [0u8; 16];
++            assert_eq!(read_from(&request(48), &mut out), Ok(()));
++            assert_eq!(out[..], bytes[48..64]);
++            assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
++        }
++        // SAFETY: created above and not shared.
++        assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
++        release::<File>(file.cast());
++        std::fs::remove_file(&path).unwrap();
++    }
++
+     fn queue_for_test() -> *mut Instance<Queue> {
+         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
+         let mut raw = std::ptr::null_mut();

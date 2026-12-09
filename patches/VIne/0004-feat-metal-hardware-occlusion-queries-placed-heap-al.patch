@@ -1,0 +1,4029 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 08:42:24 +0800
+Subject: [PATCH 4/9] feat(metal): hardware occlusion queries, placed heap
+ aliasing, and lazy tiered archive memory reduction
+
+---
+ crates/victory-d3d12/build.rs              |   13 +
+ crates/victory-d3d12/src/draw.rs           |  243 +++--
+ crates/victory-d3d12/src/exec.rs           |  298 ++++-
+ crates/victory-d3d12/src/features.rs       |    7 +-
+ crates/victory-d3d12/src/graphics.rs       |   36 +-
+ crates/victory-d3d12/src/lib.rs            |   55 +
+ crates/victory-d3d12/src/memheap.rs        |  217 +++-
+ crates/victory-d3d12/src/repeat.rs         |   27 +
+ crates/victory-d3d12/src/resource.rs       |    4 +-
+ crates/victory-d3d12/src/stubs.rs          |  177 ++-
+ crates/victory-d3d12/src/submit.rs         |   18 +-
+ crates/victory-d3d12/src/tiles.rs          |    1 +
+ crates/victory-d3d12/src/tiles/reserved.rs |    1 +
+ crates/victory-d3d12/tests/occlusion.rs    |  409 +++++++
+ crates/victory-metal/src/lib.rs            |   32 +
+ crates/victory-metal/src/render.rs         |   20 +
+ crates/victorymsc-unix/src/archive.rs      | 1141 +++++++++++++++++---
+ crates/victorymsc-unix/src/pipeline.rs     |   36 +-
+ crates/victorymsc-unix/src/sizes.rs        |  243 ++++-
+ 19 files changed, 2629 insertions(+), 349 deletions(-)
+ create mode 100644 crates/victory-d3d12/tests/occlusion.rs
+
+diff --git a/crates/victory-d3d12/build.rs b/crates/victory-d3d12/build.rs
+index 2061b2be18a1b815b6ebd5a5ed92523326f5b5e2..5af74b66a1de8a2ce3be00c888b3b6e9f46a4ea6 100644
+--- a/crates/victory-d3d12/build.rs
++++ b/crates/victory-d3d12/build.rs
+@@ -489,6 +489,19 @@ kernel void buffer_write(device const WriteItem *items [[buffer(0)]],
+     out[2] = w.words[2];
+     out[3] = w.words[3];
+ }
++
++// Accumulates a visibility query's scratch slot into its primary slot when an
++// occlusion query spans multiple Metal render passes (mode 1 = boolean, 2 = counting).
++kernel void query_accumulate(device ulong *buf [[buffer(0)]],
++                             constant uint4 &a [[buffer(1)]],
++                             uint i [[thread_position_in_grid]]) {
++    if (i != 0u) {
++        return;
++    }
++    ulong cur = buf[a.x];
++    ulong add = buf[a.y];
++    buf[a.x] = (a.z == 1u) ? (((cur | add) != 0ul) ? 1ul : 0ul) : (cur + add);
++}
+ "#;
+ 
+ fn main() {
+diff --git a/crates/victory-d3d12/src/draw.rs b/crates/victory-d3d12/src/draw.rs
+index 785e0606c01013ebf88cbb6e577f008d3d4e4721..e1ac745ddd653a61bd81357e0e0cced3aeca6317 100644
+--- a/crates/victory-d3d12/src/draw.rs
++++ b/crates/victory-d3d12/src/draw.rs
+@@ -31,6 +31,25 @@ use victory_metal::{
+ const DRAW_ARGUMENTS: u8 = 4;
+ const DRAW_UNIFORMS: u8 = 5;
+ 
++/// An active D3D12 occlusion query on the current command list.
++#[derive(Clone, Copy)]
++pub(crate) struct ActiveQuery {
++    pub heap_buf: Handle,
++    /// Byte offset (`index * 8`) of the query slot in `heap_buf`.
++    pub offset: u64,
++    /// Byte offset (`count * 8`) of the heap's trailing scratch slot for
++    /// multi-pass accumulation.
++    pub scratch_offset: u64,
++    /// `rm::visibility::BOOLEAN` (1) or `rm::visibility::COUNTING` (2).
++    pub mode: u8,
++    /// `Pass::pass_id` of the render pass that last drew for this query (0: none yet).
++    pub last_pass_id: u64,
++    /// True if a subsequent render pass wrote into `scratch_offset` and must be
++    /// accumulated into `offset` before another pass reuses `scratch_offset` or
++    /// when `EndQuery` completes.
++    pub pending_scratch_add: bool,
++}
++
+ /// The graphics state a list sets.
+ #[derive(Default)]
+ pub(crate) struct Gfx {
+@@ -47,6 +66,11 @@ pub(crate) struct Gfx {
+     pub roots: exec::Roots,
+     /// The roots' generation (`Batch::next_generation`).
+     pub roots_generation: u64,
++    /// Primary occlusion visibility buffer discovered by pre-scanning the list
++    /// so passes open with it already attached (zero pass splits at `BeginQuery`).
++    pub default_vis_buf: Handle,
++    /// Currently open occlusion query (`BeginQuery` .. `EndQuery`).
++    pub active_query: Option<ActiveQuery>,
+ }
+ 
+ impl Gfx {
+@@ -81,6 +105,8 @@ impl Gfx {
+         self.stencil_ref = 0;
+         self.roots.clear();
+         self.roots_generation = roots_generation;
++        self.default_vis_buf = 0;
++        self.active_query = None;
+     }
+ }
+ 
+@@ -263,6 +289,12 @@ pub(crate) fn recycle(gpu: &Gpu, chunks: Vec<Chunk>) {
+ /// An open render pass.
+ pub(crate) struct Pass {
+     pub encoder: Handle,
++    /// Unique non-zero ID within the current `Batch`.
++    pub pass_id: u64,
++    /// Attached `MTLRenderPassDescriptor.visibilityResultBuffer` (0 if none).
++    pub visibility_buffer: Handle,
++    /// Current hardware `(mode, byte_offset)` set on `encoder` (`DISABLED = 0`).
++    pub visibility: (u8, u64),
+     colors: Vec<views::Target>,
+     depth: Option<views::Target>,
+     width: u32,
+@@ -285,51 +317,6 @@ pub(crate) struct Pass {
+     pub bound: Box<Bound>,
+ }
+ 
+-/// Graphics pipelines whose `DepthEnable == FALSE && StencilEnable == FALSE`,
+-/// keyed by `Pipeline` address with a weak COM reference so dead pipelines
+-/// are pruned automatically.
+-static DEPTH_DISABLED_PSOS: Mutex<Option<HashMap<usize, windows_core::Weak<ID3D12PipelineState>>>> =
+-    Mutex::new(None);
+-
+-pub(crate) fn note_depth_disabled(
+-    pipeline_key: usize,
+-    disabled: bool,
+-    weak: Option<windows_core::Weak<ID3D12PipelineState>>,
+-) {
+-    let mut guard = DEPTH_DISABLED_PSOS
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner());
+-    let map = guard.get_or_insert_with(HashMap::new);
+-    if map.len() >= 64 {
+-        map.retain(|_, w| w.upgrade().is_some());
+-    }
+-    if disabled {
+-        if let Some(w) = weak {
+-            map.insert(pipeline_key, w);
+-        }
+-    } else {
+-        map.remove(&pipeline_key);
+-    }
+-}
+-
+-pub(crate) fn forget_depth_disabled(pipeline_key: usize) {
+-    if let Some(map) = DEPTH_DISABLED_PSOS
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .as_mut()
+-    {
+-        map.remove(&pipeline_key);
+-    }
+-}
+-
+-fn is_depth_disabled(pipeline_key: usize) -> bool {
+-    DEPTH_DISABLED_PSOS
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .as_ref()
+-        .is_some_and(|m| m.contains_key(&pipeline_key))
+-}
+-
+ /// Parameters for a `ResolveSubresource` / `ResolveSubresourceRegion` or
+ /// `BeginRenderPass` ending-access resolve.
+ #[derive(Clone)]
+@@ -898,13 +885,16 @@ fn open_planned(
+     explicit: bool,
+     scratch_depth_dont_care: bool,
+     any_clear_label: bool,
++    visibility_buffer: Handle,
+ ) -> bool {
+     let (mut info, width, height) =
+         pass_info_planned(colors, color_plans, depth, depth_plan, area);
++    info.visibility_buffer = visibility_buffer;
+     let Some(encoder) = batch.render(&mut info) else {
+         eprintln!("victory-d3d12: Metal refused a render pass");
+         return false;
+     };
++    let pass_id = batch.next_render_pass_id();
+     let label = debug::msc(gpu).map(|m| {
+         let target = |t: &views::Target| {
+             format!(
+@@ -934,6 +924,9 @@ fn open_planned(
+     };
+     batch.open = Open::Render(Pass {
+         encoder,
++        pass_id,
++        visibility_buffer,
++        visibility: (rm::visibility::DISABLED, 0),
+         colors: colors.to_vec(),
+         depth,
+         width,
+@@ -988,6 +981,7 @@ fn open(
+         false,
+         false,
+         clear.is_some(),
++        0,
+     )
+ }
+ 
+@@ -1068,6 +1062,10 @@ pub(crate) fn open_explicit(
+         (None, DepthPlan::default())
+     };
+     let area = (targets.is_empty() && depth_target.is_none()).then(|| attachmentless_area(gfx));
++    let vis_buf = gfx
++        .active_query
++        .map(|q| q.heap_buf)
++        .unwrap_or(gfx.default_vis_buf);
+     open_planned(
+         gpu,
+         batch,
+@@ -1079,6 +1077,7 @@ pub(crate) fn open_explicit(
+         true,
+         false,
+         any_clear,
++        vis_buf,
+     );
+     deferred
+ }
+@@ -1192,6 +1191,7 @@ fn lookahead_pass_end(
+     depth: Option<views::Target>,
+     is_scratch_depth: bool,
+     scratch_depth_dont_care: bool,
++    pass_vis_buf: Handle,
+     color_plans: &mut [ColorPlan],
+     depth_plan: &mut DepthPlan,
+     coalesced_resolves: &mut HashSet<usize>,
+@@ -1212,7 +1212,7 @@ fn lookahead_pass_end(
+                     && let Ok(po) = p.cast_object_ref::<Pipeline>()
+                 {
+                     let g_depth = po.graphics.as_deref().map_or(0, |g| g.depth);
+-                    let disabled = is_depth_disabled(std::ptr::from_ref(&*po) as usize);
++                    let disabled = po.graphics.as_deref().is_some_and(|g| g.depth_disabled);
+                     pipeline_reopens_pass =
+                         g_depth != scratch_fmt || (scratch_depth_dont_care && !disabled);
+                 }
+@@ -1227,7 +1227,14 @@ fn lookahead_pass_end(
+             | Cmd::VertexBuffers { .. }
+             | Cmd::IndexBuffer(_)
+             | Cmd::BlendFactor(_)
+-            | Cmd::StencilRef(_) => {}
++            | Cmd::StencilRef(_)
++            | Cmd::EndQuery { .. } => {}
++            Cmd::BeginQuery { heap, .. } => {
++                let hbuf = heap.cast_object_ref::<QueryHeap>().ok().map_or(0, |h| h.buffer);
++                if hbuf != 0 && hbuf != pass_vis_buf {
++                    break;
++                }
++            }
+             Cmd::Targets { colors: c2, depth: d2 } => {
+                 if saw_end_op {
+                     break;
+@@ -1554,7 +1561,7 @@ pub(crate) fn draw(
+     batch: &mut Batch,
+     pipeline: Option<&ID3D12PipelineState>,
+     heaps: &[(D3D12_DESCRIPTOR_HEAP_TYPE, Handle, &'static Slots)],
+-    gfx: &Gfx,
++    gfx: &mut Gfx,
+     kind: Kind,
+     indirect: Option<(Handle, u64)>,
+     groups: Option<(Handle, u64)>,
+@@ -1582,7 +1589,7 @@ pub(crate) fn draw(
+         return;
+     }
+     let pipeline_key = std::ptr::from_ref(p) as usize;
+-    let pso_depth_disabled = is_depth_disabled(pipeline_key);
++    let pso_depth_disabled = g.depth_disabled;
+     // Targets: the scratch depth where the pipeline wants depth and none is set.
+     let mut depth = gfx.depth;
+     let is_scratch_depth = depth.is_none() && g.depth != 0;
+@@ -1604,15 +1611,25 @@ pub(crate) fn draw(
+     // scissors reach (it was one texel, so a draw that writes only UAVs, as
+     // a light's tiles are marked, rasterized one pixel).
+     let area = (gfx.colors.is_empty() && depth.is_none()).then(|| attachmentless_area(gfx));
++    let wanted_vis_buf = gfx
++        .active_query
++        .map(|q| q.heap_buf)
++        .unwrap_or(gfx.default_vis_buf);
+     let mut same = matches!(&batch.open, Open::Render(o)
+         if o.explicit
+             || (o.colors == gfx.colors
+                 && o.depth == depth
+                 && area.is_none_or(|a| (o.width, o.height) == a)
+-                && !(o.scratch_depth_dont_care && !pso_depth_disabled)));
++                && !(o.scratch_depth_dont_care && !pso_depth_disabled)
++                && gfx.active_query.is_none_or(|q| o.visibility_buffer == q.heap_buf)));
+     // Also flush pending clears on a matching target if an explicit pass didn't
+     // already match, or if we are about to open a new pass.
+     if !same {
++        if let Some(q) = &mut gfx.active_query
++            && q.pending_scratch_add
++        {
++            exec::flush_query_scratch(gpu, batch, q);
++        }
+         let mut color_plans = [ColorPlan::default(); 8];
+         let mut depth_plan = DepthPlan::default();
+         let mut any_clear = false;
+@@ -1807,6 +1824,7 @@ pub(crate) fn draw(
+                 depth,
+                 is_scratch_depth,
+                 is_scratch_depth && pso_depth_disabled,
++                wanted_vis_buf,
+                 &mut color_plans,
+                 &mut depth_plan,
+                 coalesced_resolves,
+@@ -1829,6 +1847,7 @@ pub(crate) fn draw(
+             false,
+             is_scratch_depth && pso_depth_disabled,
+             any_clear,
++            wanted_vis_buf,
+         );
+         if !opened {
+             return;
+@@ -1841,40 +1860,44 @@ pub(crate) fn draw(
+         return;
+     }
+     let variant_t = prof::time(prof::P::Variant);
+-    let mut strides = [0u32; 32];
+-    let mut n = 0;
+-    for slot in g.slots() {
+-        if n < strides.len() {
+-            strides[n] = gfx.vb(slot).map_or(0, |v| v.StrideInBytes);
+-        }
+-        n += 1;
+-    }
+-    let strides = &strides[..n.min(32)];
+-    let known = match &batch.open {
+-        Open::Render(pass) if pass.bound.on => pass
+-            .bound
+-            .variant
+-            .as_ref()
+-            .filter(|(key, s, n, _)| *key == pipeline_key && &s[..*n] == strides)
+-            .map(|v| v.3),
+-        _ => None,
+-    };
+     let mut compile_started = None;
+-    let variant = match known {
+-        Some(pso) => Ok((pso, false)),
+-        None => {
+-            compile_started = Some(std::time::Instant::now());
+-            submit::phase(submit::Phase::PipelineVariant);
+-            let variant = g.variant_made(gpu, strides);
+-            submit::phase(submit::Phase::Encoding);
+-            if let (Ok((pso, _)), Open::Render(pass)) = (&variant, &mut batch.open)
+-                && pass.bound.on
+-            {
+-                let mut kept = [0; 32];
+-                kept[..strides.len()].copy_from_slice(strides);
+-                pass.bound.variant = Some((pipeline_key, kept, strides.len(), *pso));
++    let variant = if g.single_pso != 0 {
++        Ok((g.single_pso, false))
++    } else {
++        let mut strides = [0u32; 32];
++        let mut n = 0;
++        for slot in g.slots() {
++            if n < strides.len() {
++                strides[n] = gfx.vb(slot).map_or(0, |v| v.StrideInBytes);
++            }
++            n += 1;
++        }
++        let strides = &strides[..n.min(32)];
++        let known = match &batch.open {
++            Open::Render(pass) if pass.bound.on => pass
++                .bound
++                .variant
++                .as_ref()
++                .filter(|(key, s, n, _)| *key == pipeline_key && &s[..*n] == strides)
++                .map(|v| v.3),
++            _ => None,
++        };
++        match known {
++            Some(pso) => Ok((pso, false)),
++            None => {
++                compile_started = Some(std::time::Instant::now());
++                submit::phase(submit::Phase::PipelineVariant);
++                let variant = g.variant_made(gpu, strides);
++                submit::phase(submit::Phase::Encoding);
++                if let (Ok((pso, _)), Open::Render(pass)) = (&variant, &mut batch.open)
++                    && pass.bound.on
++                {
++                    let mut kept = [0; 32];
++                    kept[..strides.len()].copy_from_slice(strides);
++                    pass.bound.variant = Some((pipeline_key, kept, strides.len(), *pso));
++                }
++                variant
+             }
+-            variant
+         }
+     };
+     drop(variant_t);
+@@ -1958,12 +1981,50 @@ pub(crate) fn draw(
+         scratch.clear();
+         Out::Cmds(scratch)
+     };
+-    let abort = |chain: &mut Out, bound: &mut Bound| {
++    let prev_vis = pass.visibility;
++    let prev_query = gfx.active_query;
++    let abort = |chain: &mut Out,
++                 bound: &mut Bound,
++                 vis: &mut (u8, u64),
++                 active_q: &mut Option<ActiveQuery>| {
+         if let (Some(m), Out::Cmds(cmds)) = (mark, chain) {
+             cmds.rewind(m);
+         }
+         bound.reset();
++        *vis = prev_vis;
++        *active_q = prev_query;
++    };
++    let desired_vis = match &mut gfx.active_query {
++        Some(q) if pass.visibility_buffer == q.heap_buf => {
++            let offset = if q.last_pass_id == 0 {
++                q.last_pass_id = pass.pass_id;
++                q.offset
++            } else if q.last_pass_id == pass.pass_id {
++                if q.pending_scratch_add {
++                    q.scratch_offset
++                } else {
++                    q.offset
++                }
++            } else {
++                // Subsequent render pass while the same query stays open: write
++                // into the heap's trailing scratch slot and accumulate later so
++                // Metal does not overwrite the prior pass's count.
++                q.last_pass_id = pass.pass_id;
++                q.pending_scratch_add = true;
++                q.scratch_offset
++            };
++            (q.mode, offset)
++        }
++        _ => (rm::visibility::DISABLED, 0),
+     };
++    if pass.visibility_buffer != 0 && pass.visibility != desired_vis {
++        chain.push(rm::SetVisibilityResultMode {
++            base: CmdBase::new(cmd::SET_VISIBILITY_RESULT_MODE),
++            offset: desired_vis.1,
++            mode: desired_vis.0,
++        });
++        pass.visibility = desired_vis;
++    }
+     if Bound::wants(on, &mut pass.bound.pso, pso) {
+         chain.push(rm::SetPso {
+             base: CmdBase::new(cmd::SET_PSO),
+@@ -2159,7 +2220,7 @@ pub(crate) fn draw(
+             &mut used,
+         );
+         if mesh_groups.is_none() {
+-            abort(&mut chain, &mut pass.bound);
++            abort(&mut chain, &mut pass.bound, &mut pass.visibility, &mut gfx.active_query);
+             return;
+         }
+     }
+@@ -2200,7 +2261,7 @@ pub(crate) fn draw(
+             Some((params, offset)) => Err((params, offset)),
+             None => {
+                 let Some(taken) = arena.take(gpu, 512) else {
+-                    abort(&mut chain, &mut pass.bound);
++                    abort(&mut chain, &mut pass.bound, &mut pass.visibility, &mut gfx.active_query);
+                     return;
+                 };
+                 if on && indirect.is_some() {
+@@ -2297,7 +2358,7 @@ pub(crate) fn draw(
+             let (buffer, offset) = indirect.expect("checked");
+             let Some(primitive_type) = primitive(gfx.topology) else {
+                 stub("a draw of a topology Metal has not");
+-                abort(&mut chain, &mut pass.bound);
++                abort(&mut chain, &mut pass.bound, &mut pass.visibility, &mut gfx.active_query);
+                 return;
+             };
+             if matches!(kind, Kind::Draw { .. }) {
+@@ -2310,7 +2371,7 @@ pub(crate) fn draw(
+             } else {
+                 let Some((b, ib_offset, format)) = index_buffer else {
+                     stub("an indexed draw without an index buffer");
+-                    abort(&mut chain, &mut pass.bound);
++                    abort(&mut chain, &mut pass.bound, &mut pass.visibility, &mut gfx.active_query);
+                     return;
+                 };
+                 let wide = format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+@@ -2348,7 +2409,7 @@ pub(crate) fn draw(
+         } => {
+             let Some(primitive_type) = primitive(gfx.topology) else {
+                 stub("a draw of a topology Metal has not");
+-                abort(&mut chain, &mut pass.bound);
++                abort(&mut chain, &mut pass.bound, &mut pass.visibility, &mut gfx.active_query);
+                 return;
+             };
+             chain.push(rm::Draw {
+@@ -2369,12 +2430,12 @@ pub(crate) fn draw(
+         } => {
+             let Some(primitive_type) = primitive(gfx.topology) else {
+                 stub("a draw of a topology Metal has not");
+-                abort(&mut chain, &mut pass.bound);
++                abort(&mut chain, &mut pass.bound, &mut pass.visibility, &mut gfx.active_query);
+                 return;
+             };
+             let Some((b, offset, format)) = index_buffer else {
+                 stub("an indexed draw without an index buffer");
+-                abort(&mut chain, &mut pass.bound);
++                abort(&mut chain, &mut pass.bound, &mut pass.visibility, &mut gfx.active_query);
+                 return;
+             };
+             let wide = format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+@@ -3302,6 +3363,7 @@ pub(crate) fn resolve(gpu: &Gpu, batch: &mut Batch, op: &ResolveOp) {
+                 false,
+                 false,
+                 false,
++                0,
+             ) {
+                 batch.end();
+             }
+@@ -3341,6 +3403,7 @@ pub(crate) fn resolve(gpu: &Gpu, batch: &mut Batch, op: &ResolveOp) {
+                 false,
+                 false,
+                 false,
++                0,
+             ) {
+                 batch.end();
+             }
+diff --git a/crates/victory-d3d12/src/exec.rs b/crates/victory-d3d12/src/exec.rs
+index 5f0cf6dc1e8c5ae6b69fcac0611df682d2423cf3..abdcd5ed7ba5b841897b83f21dad1d2c630123bd 100644
+--- a/crates/victory-d3d12/src/exec.rs
++++ b/crates/victory-d3d12/src/exec.rs
+@@ -159,6 +159,9 @@ pub(crate) struct State {
+     deferred_resolves: Vec<draw::ResolveOp>,
+     /// Indices of `Cmd::Resolve` already coalesced into hardware pass end.
+     coalesced_resolves: HashSet<usize>,
++    /// `(heap_buf, slot_index)` pairs already begun in the current list (used
++    /// only when a list contains queries, to re-zero a reused slot mid-list).
++    query_dirty_slots: HashSet<(Handle, u32)>,
+ }
+ 
+ impl State {
+@@ -177,6 +180,9 @@ impl State {
+         self.pending.clear_state();
+         self.deferred_resolves.clear();
+         self.coalesced_resolves.clear();
++        if !self.query_dirty_slots.is_empty() {
++            self.query_dirty_slots.clear();
++        }
+     }
+ }
+ 
+@@ -329,6 +335,14 @@ fn describe(cmd: &Cmd) -> String {
+         Cmd::EndRenderPass => "end render pass".into(),
+         Cmd::Resolve(op) => format!("resolve {:#x} -> {:#x}", op.src_tex, op.dst_tex),
+         Cmd::Translate(t) => format!("heap translation {t:?}"),
++        Cmd::BeginQuery { index, .. } => format!("begin query {index}"),
++        Cmd::EndQuery { index, .. } => format!("end query {index}"),
++        Cmd::ResolveQueryData {
++            start,
++            count,
++            dst_offset,
++            ..
++        } => format!("resolve queries {start}..+{count} -> +{dst_offset:#x}"),
+         _ => "state".into(),
+     }
+ }
+@@ -389,8 +403,12 @@ fn part(cmd: &Cmd) -> prof::P {
+         Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => P::Clear,
+         Cmd::ClearUav { .. } => P::ClearUav,
+         Cmd::Barrier { .. } => P::Barrier,
+-        Cmd::Discard { .. } | Cmd::BeginRenderPass { .. } | Cmd::EndRenderPass => P::State,
+-        Cmd::Resolve(_) => P::Copy,
++        Cmd::Discard { .. }
++        | Cmd::BeginRenderPass { .. }
++        | Cmd::EndRenderPass
++        | Cmd::BeginQuery { .. }
++        | Cmd::EndQuery { .. } => P::State,
++        Cmd::Resolve(_) | Cmd::ResolveQueryData { .. } => P::Copy,
+         Cmd::Translate(_) | Cmd::Metal(_) => P::Other,
+     }
+ }
+@@ -415,6 +433,9 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+     if let Open::Render(pass) = &mut batch.open {
+         pass.bound.forget_variant();
+     }
++    if recorded.has_queries {
++        prepare_queries(batch, s, cmds);
++    }
+     let mut scanned = 0;
+     // A row of heap translations since its last barrier (`heaps::encode`).
+     let mut translations = Vec::new();
+@@ -553,7 +574,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+                 batch,
+                 s.pipeline.as_ref(),
+                 &s.heaps,
+-                &s.gfx,
++                &mut s.gfx,
+                 draw::Kind::Draw {
+                     vertices: *vertices,
+                     instances: *instances,
+@@ -576,7 +597,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+                 batch,
+                 s.pipeline.as_ref(),
+                 &s.heaps,
+-                &s.gfx,
++                &mut s.gfx,
+                 draw::Kind::Indexed {
+                     indices: *indices,
+                     instances: *instances,
+@@ -594,7 +615,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+                 batch,
+                 s.pipeline.as_ref(),
+                 &s.heaps,
+-                &s.gfx,
++                &mut s.gfx,
+                 draw::Kind::Mesh(*groups),
+                 None,
+                 None,
+@@ -858,7 +879,7 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+                             batch,
+                             s.pipeline.as_ref(),
+                             &s.heaps,
+-                            &s.gfx,
++                            &mut s.gfx,
+                             kind,
+                             None,
+                             None,
+@@ -995,11 +1016,227 @@ pub(crate) fn run(recorded: &Recorded, s: &mut State, batch: &mut Batch) {
+                 s.pending.flush_clears(gpu, batch);
+                 external::run(batch, work);
+             }
++            Cmd::BeginQuery { heap, kind, index } => {
++                if let Some(mut prev) = s.gfx.active_query.take()
++                    && prev.pending_scratch_add
++                {
++                    flush_query_scratch(gpu, batch, &mut prev);
++                }
++                let Ok(qheap) = heap.cast_object_ref::<QueryHeap>() else {
++                    continue;
++                };
++                if *index >= qheap.desc.Count {
++                    continue;
++                }
++                if !s.query_dirty_slots.insert((qheap.buffer, *index)) {
++                    // Slot reused within the same command list: zero it explicitly
++                    // before counting so a zero-draw query does not keep a stale count.
++                    let off = u64::from(*index) * 8;
++                    batch.full_barrier();
++                    batch.copy(
++                        CmdFillBuffer {
++                            base: CmdBase::new(blit::FILL_BUFFER),
++                            buffer: qheap.buffer,
++                            offset: off,
++                            length: 8,
++                            value: 0,
++                        },
++                        || "re-zero reused occlusion slot".into(),
++                        Span::NONE,
++                        Span::bytes(qheap.buffer, off, 8),
++                    );
++                    batch.full_barrier();
++                }
++                let mode = if *kind == D3D12_QUERY_TYPE_BINARY_OCCLUSION {
++                    victory_metal::render::visibility::BOOLEAN
++                } else {
++                    victory_metal::render::visibility::COUNTING
++                };
++                s.gfx.active_query = Some(draw::ActiveQuery {
++                    heap_buf: qheap.buffer,
++                    offset: u64::from(*index) * 8,
++                    scratch_offset: u64::from(qheap.desc.Count) * 8,
++                    mode,
++                    last_pass_id: 0,
++                    pending_scratch_add: false,
++                });
++            }
++            Cmd::EndQuery { .. } => {
++                if let Some(mut q) = s.gfx.active_query.take()
++                    && q.pending_scratch_add
++                {
++                    flush_query_scratch(gpu, batch, &mut q);
++                }
++            }
++            Cmd::ResolveQueryData {
++                heap,
++                start,
++                count,
++                dst,
++                dst_offset,
++                ..
++            } => {
++                if let Some(q) = &mut s.gfx.active_query
++                    && q.pending_scratch_add
++                {
++                    flush_query_scratch(gpu, batch, q);
++                }
++                s.pending.flush_clears(gpu, batch);
++                let Ok(qheap) = heap.cast_object_ref::<QueryHeap>() else {
++                    continue;
++                };
++                let Some(dst_res) = resource::of(Some(dst)) else {
++                    continue;
++                };
++                if dst_res.buffer == 0 || *start >= qheap.desc.Count {
++                    continue;
++                }
++                let n = (*count).min(qheap.desc.Count - *start);
++                let len = u64::from(n) * 8;
++                if len == 0 || dst_offset.saturating_add(len) > dst_res.desc.Width {
++                    continue;
++                }
++                let src_offset = u64::from(*start) * 8;
++                let dst_off = dst_res.base + *dst_offset;
++                // End any open render pass and order this blit after all prior
++                // render encoders (required when ENCODER_ORDER=d3d12 since D3D12
++                // has no resource barrier between EndQuery and ResolveQueryData).
++                batch.full_barrier();
++                let c = CmdCopyBuffer {
++                    base: CmdBase::new(blit::COPY_BUFFER_TO_BUFFER),
++                    src: qheap.buffer,
++                    src_offset,
++                    dst: dst_res.buffer,
++                    dst_offset: dst_off,
++                    length: len,
++                };
++                batch.copy(
++                    c,
++                    || "resolve occlusion queries".into(),
++                    Span::bytes(qheap.buffer, src_offset, len),
++                    Span::bytes(dst_res.buffer, dst_off, len),
++                );
++            }
+         }
+     }
++    if let Some(mut q) = s.gfx.active_query.take()
++        && q.pending_scratch_add
++    {
++        flush_query_scratch(gpu, batch, &mut q);
++    }
+     s.pending.flush_clears(gpu, batch);
+ }
+ 
++/// Pre-scans a query-bearing command list to identify its primary visibility
++/// buffer (attaching it upfront to avoid pass splits at `BeginQuery`) and
++/// zeroes every touched query slot range once via a single blit fill.
++fn prepare_queries(batch: &mut Batch, s: &mut State, cmds: &[Cmd]) {
++    let mut ranges: Vec<(Handle, u32, u32)> = Vec::new();
++    for cmd in cmds {
++        if let Cmd::BeginQuery { heap, index, .. } = cmd
++            && let Ok(qheap) = heap.cast_object_ref::<QueryHeap>()
++            && *index < qheap.desc.Count
++        {
++            if s.gfx.default_vis_buf == 0 {
++                s.gfx.default_vis_buf = qheap.buffer;
++            }
++            if let Some(entry) = ranges.iter_mut().find(|(b, _, _)| *b == qheap.buffer) {
++                entry.1 = entry.1.min(*index);
++                entry.2 = entry.2.max(*index);
++            } else {
++                ranges.push((qheap.buffer, *index, *index));
++            }
++        }
++    }
++    if ranges.is_empty() {
++        return;
++    }
++    for (buf, min_idx, max_idx) in ranges {
++        let offset = u64::from(min_idx) * 8;
++        let length = u64::from(max_idx - min_idx + 1) * 8;
++        batch.copy(
++            CmdFillBuffer {
++                base: CmdBase::new(blit::FILL_BUFFER),
++                buffer: buf,
++                offset,
++                length,
++                value: 0,
++            },
++            || "zero occlusion query range".into(),
++            Span::NONE,
++            Span::bytes(buf, offset, length),
++        );
++    }
++    // Order subsequent render passes after the zeroing blit (especially under
++    // ENCODER_ORDER=d3d12, since Metal visibility buffers are untracked).
++    batch.full_barrier();
++}
++
++/// Accumulates an active occlusion query's scratch slot (`q.scratch_offset`)
++/// into its primary slot (`q.offset`) when the query drew across multiple Metal
++/// render passes.
++pub(crate) fn flush_query_scratch(gpu: &Gpu, batch: &mut Batch, q: &mut draw::ActiveQuery) {
++    if !q.pending_scratch_add {
++        return;
++    }
++    q.pending_scratch_add = false;
++    static PSO: OnceLock<Option<Handle>> = OnceLock::new();
++    let Some(pso) = kernel(gpu, &PSO, c"query_accumulate") else {
++        return;
++    };
++    let Some((args, args_at, cpu)) = batch.arena.take(gpu, 16) else {
++        return;
++    };
++    // SAFETY: 16 bytes just taken from the batch arena.
++    unsafe {
++        cpu.cast::<[u32; 4]>().write_unaligned([
++            (q.offset / 8) as u32,
++            (q.scratch_offset / 8) as u32,
++            u32::from(q.mode),
++            0,
++        ]);
++    }
++    batch.full_barrier();
++    batch.encode_compute_helper(|chain, before| {
++        if before > 0 {
++            chain.push(CmdMemoryBarrier {
++                base: CmdBase::new(compute::MEMORY_BARRIER),
++                scope: scope::BUFFERS,
++            });
++        }
++        chain.push(CmdSetPso {
++            base: CmdBase::new(compute::SET_PSO),
++            pso,
++            threadgroup_size: Size {
++                width: 1,
++                height: 1,
++                depth: 1,
++            },
++        });
++        chain.push(CmdSetBuffer {
++            base: CmdBase::new(compute::SET_BUFFER),
++            buffer: q.heap_buf,
++            offset: 0,
++            index: 0,
++        });
++        chain.push(CmdSetBuffer {
++            base: CmdBase::new(compute::SET_BUFFER),
++            buffer: args,
++            offset: args_at,
++            index: 1,
++        });
++        chain.push(CmdDispatch {
++            base: CmdBase::new(compute::DISPATCH),
++            size: Size {
++                width: 1,
++                height: 1,
++                depth: 1,
++            },
++        });
++    });
++    batch.full_barrier();
++}
++
+ /// Encodes `ExecuteIndirect`'s `max` records of `sig` from `args` at
+ /// `offset` as draws or dispatches that take their counts from the records
+ /// on the GPU; with `count` (a count buffer and its offset), only the first
+@@ -1101,7 +1338,7 @@ fn indirect_on_gpu(
+                 batch,
+                 s.pipeline.as_ref(),
+                 &s.heaps,
+-                &s.gfx,
++                &mut s.gfx,
+                 draw::Kind::Draw {
+                     vertices: 0,
+                     instances: 0,
+@@ -1118,7 +1355,7 @@ fn indirect_on_gpu(
+                 batch,
+                 s.pipeline.as_ref(),
+                 &s.heaps,
+-                &s.gfx,
++                &mut s.gfx,
+                 draw::Kind::Indexed {
+                     indices: 0,
+                     instances: 0,
+@@ -1136,7 +1373,7 @@ fn indirect_on_gpu(
+                 batch,
+                 s.pipeline.as_ref(),
+                 &s.heaps,
+-                &s.gfx,
++                &mut s.gfx,
+                 draw::Kind::Mesh(none),
+                 record,
+                 None,
+@@ -1167,7 +1404,7 @@ fn indirect_on_gpu(
+                     batch,
+                     s.pipeline.as_ref(),
+                     &s.heaps,
+-                    &s.gfx,
++                    &mut s.gfx,
+                     draw::Kind::Draw {
+                         vertices: 0,
+                         instances: 0,
+@@ -1184,7 +1421,7 @@ fn indirect_on_gpu(
+                     batch,
+                     s.pipeline.as_ref(),
+                     &s.heaps,
+-                    &s.gfx,
++                    &mut s.gfx,
+                     draw::Kind::Indexed {
+                         indices: 0,
+                         instances: 0,
+@@ -1202,7 +1439,7 @@ fn indirect_on_gpu(
+                     batch,
+                     s.pipeline.as_ref(),
+                     &s.heaps,
+-                    &s.gfx,
++                    &mut s.gfx,
+                     draw::Kind::Mesh(none),
+                     record,
+                     None,
+@@ -1294,6 +1531,7 @@ fn geometry_groups(
+             | Cmd::TextureToTexture { .. }
+             | Cmd::ClearUav { .. }
+             | Cmd::Resolve(_)
++            | Cmd::ResolveQueryData { .. }
+             | Cmd::BeginRenderPass { .. }
+             | Cmd::EndRenderPass
+             | Cmd::Translate(_)
+@@ -1383,6 +1621,7 @@ fn geometry_groups(
+     if order::mode() == order::Mode::D3d12 {
+         batch.full_barrier();
+     }
++    let mut emitted_any = false;
+     for job in jobs {
+         let Some((groups, groups_at, _)) = batch.arena.take(gpu, job.n * GROUPS_RECORD) else {
+             continue;
+@@ -1405,22 +1644,31 @@ fn geometry_groups(
+         }
+         // Without a count, the records stand in for it (not read).
+         let count = job.count.unwrap_or(job.records);
++        let first_job = !emitted_any;
++        emitted_any = true;
++        let profile_each = submit::profile();
+         batch.encode_compute_helper(|chain, before| {
+-            if before > 0 {
++            // Independent geometry_groups jobs read finalized indirect records
++            // and write disjoint batch-arena slices, so only the first job
++            // needs a barrier behind earlier compute work in the same encoder
++            // and only the first job (or a profiled encoder) needs SET_PSO.
++            if first_job && before > 0 {
+                 chain.push(CmdMemoryBarrier {
+                     base: CmdBase::new(compute::MEMORY_BARRIER),
+                     scope: scope::BUFFERS | scope::TEXTURES,
+                 });
+             }
+-            chain.push(CmdSetPso {
+-                base: CmdBase::new(compute::SET_PSO),
+-                pso,
+-                threadgroup_size: Size {
+-                    width: 64,
+-                    height: 1,
+-                    depth: 1,
+-                },
+-            });
++            if first_job || profile_each {
++                chain.push(CmdSetPso {
++                    base: CmdBase::new(compute::SET_PSO),
++                    pso,
++                    threadgroup_size: Size {
++                        width: 64,
++                        height: 1,
++                        depth: 1,
++                    },
++                });
++            }
+             for (index, (buffer, offset)) in
+                 [job.records, count, (groups, groups_at), (args, args_at)]
+                     .into_iter()
+@@ -1442,7 +1690,7 @@ fn geometry_groups(
+                 },
+             });
+         });
+-        if submit::profile() {
++        if profile_each {
+             batch.what = Some("geometry groups".into());
+             batch.end();
+         }
+@@ -2206,11 +2454,15 @@ impl List {
+ 
+     pub(crate) fn push(&self, cmd: Cmd) {
+         let has_geo = matches!(&cmd, Cmd::Pipeline(p) if draw::geometry_of(Some(p)).is_some());
++        let has_q = matches!(&cmd, Cmd::BeginQuery { .. });
+         let mut rec = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
+         let rec = std::sync::Arc::make_mut(&mut rec);
+         if has_geo {
+             rec.has_geometry = true;
+         }
++        if has_q {
++            rec.has_queries = true;
++        }
+         rec.cmds.push(cmd);
+     }
+ }
+diff --git a/crates/victory-d3d12/src/features.rs b/crates/victory-d3d12/src/features.rs
+index 8c2142e97e5f1f441fc4b84ffc544675d2715053..80381812539b537c5c1445a1b6491f74b5181ebb 100644
+--- a/crates/victory-d3d12/src/features.rs
++++ b/crates/victory-d3d12/src/features.rs
+@@ -37,7 +37,12 @@ pub unsafe fn check(
+                 } else {
+                     D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED
+                 },
+-                ResourceHeapTier: D3D12_RESOURCE_HEAP_TIER_2,
++                ResourceHeapTier: if std::env::var("VICTORY_D3D12_HEAP_TIER").as_deref() == Ok("2")
++                {
++                    D3D12_RESOURCE_HEAP_TIER_2
++                } else {
++                    D3D12_RESOURCE_HEAP_TIER_1
++                },
+                 TypedUAVLoadAdditionalFormats: true.into(),
+                 ..Default::default()
+             };
+diff --git a/crates/victory-d3d12/src/graphics.rs b/crates/victory-d3d12/src/graphics.rs
+index ebec19c83031dbd5f259b10c67a473fe57f6726b..d70df1536209bb615607d4d9bda48d301138a99b 100644
+--- a/crates/victory-d3d12/src/graphics.rs
++++ b/crates/victory-d3d12/src/graphics.rs
+@@ -36,6 +36,12 @@ pub(crate) struct Graphics {
+     pub raster: victory_metal::render::SetRasterizerState,
+     /// The depth attachment's Metal format (0: none).
+     pub depth: u32,
++    /// True when both `DepthEnable` and `StencilEnable` are false.
++    pub depth_disabled: bool,
++    /// Fast-path PSO handle for pipelines that can never have another vertex-stride
++    /// variant (mesh, geometry, or zero vertex input slots), avoiding `variants`
++    /// mutex locks on every draw and letting us release `MTLFunction`s immediately.
++    pub single_pso: Handle,
+     pub mesh_threads: [u64; 3],
+     pub object_threads: [u64; 3],
+     pub has_object: bool,
+@@ -742,7 +748,7 @@ pub(crate) fn pipeline(
+             n.get(2).copied().unwrap_or(1).max(1),
+         ]
+     };
+-    let g = Graphics {
++    let mut g = Graphics {
+         mesh,
+         params,
+         slots,
+@@ -750,6 +756,8 @@ pub(crate) fn pipeline(
+         dsso,
+         raster,
+         depth,
++        depth_disabled: !d.depth.DepthEnable.as_bool() && !d.depth.StencilEnable.as_bool(),
++        single_pso: 0,
+         mesh_threads: if mesh { threads(&first) } else { [1; 3] },
+         object_threads: object.as_ref().map_or([1; 3], threads),
+         has_object: object.is_some(),
+@@ -764,6 +772,20 @@ pub(crate) fn pipeline(
+     });
+     submit::add_since(submit::S::PsoUs, started);
+     let pso = pso?;
++    if g.mesh || g.slots.is_empty() {
++        g.single_pso = pso;
++        // No vertex-stride variants can ever be built from this pipeline, so
++        // drop the retained `MTLFunction`s (and their `MTLLibrary` AIR bitcode) now.
++        // SAFETY: owned handles, released once and zeroed before `Graphics::drop`.
++        unsafe {
++            for f in [&mut g.params.vertex, &mut g.params.fragment, &mut g.params.object] {
++                if *f != 0 {
++                    (gpu.wm.NSObject_release)(*f);
++                    *f = 0;
++                }
++            }
++        }
++    }
+     Ok(Pipeline {
+         device,
+         pso,
+@@ -949,6 +971,13 @@ fn geometry_pipeline(
+             return Err(fail(&why));
+         }
+     };
++    // Geometry pipelines never build additional stride variants; release the
++    // fragment `MTLFunction` (and its `MTLLibrary`) immediately now that the PSO exists.
++    if params.fragment != 0 {
++        // SAFETY: owned handle, released once and zeroed before `Graphics::drop`.
++        unsafe { (gpu.wm.NSObject_release)(params.fragment) };
++        params.fragment = 0;
++    }
+     let g = Graphics {
+         mesh: false,
+         params,
+@@ -957,6 +986,8 @@ fn geometry_pipeline(
+         dsso,
+         raster,
+         depth,
++        depth_disabled: !d.depth.DepthEnable.as_bool() && !d.depth.StencilEnable.as_bool(),
++        single_pso: pso,
+         mesh_threads: [1; 3],
+         object_threads: [1; 3],
+         has_object: false,
+@@ -988,6 +1019,9 @@ impl Graphics {
+ 
+     /// [`Graphics::variant`], and whether it was made now.
+     pub fn variant_made(&self, gpu: &Gpu, strides: &[u32]) -> Result<(Handle, bool), String> {
++        if self.single_pso != 0 {
++            return Ok((self.single_pso, false));
++        }
+         let mut variants = self.variants.lock().unwrap_or_else(|e| e.into_inner());
+         if self.geometry.is_some() {
+             // One pipeline: the strides go in the draw's vertex buffer table.
+diff --git a/crates/victory-d3d12/src/lib.rs b/crates/victory-d3d12/src/lib.rs
+index d11131fbdb8493005d459203f0cf2a905de1971a..50999d056dd4b06fbed1556c124edfeef96d2d06 100644
+--- a/crates/victory-d3d12/src/lib.rs
++++ b/crates/victory-d3d12/src/lib.rs
+@@ -501,6 +501,27 @@ pub(crate) enum Cmd {
+     /// Host work on Metal (`VictoryMetalRecord`), on a command buffer of
+     /// its own.
+     Metal(std::sync::Arc<external::Recorded>),
++    /// `BeginQuery` (occlusion / binary occlusion).
++    BeginQuery {
++        heap: ID3D12QueryHeap,
++        kind: D3D12_QUERY_TYPE,
++        index: u32,
++    },
++    /// `EndQuery` (occlusion / binary occlusion).
++    EndQuery {
++        heap: ID3D12QueryHeap,
++        kind: D3D12_QUERY_TYPE,
++        index: u32,
++    },
++    /// `ResolveQueryData` (copies 8-byte visibility counts to destination buffer).
++    ResolveQueryData {
++        heap: ID3D12QueryHeap,
++        kind: D3D12_QUERY_TYPE,
++        start: u32,
++        count: u32,
++        dst: ID3D12Resource,
++        dst_offset: u64,
++    },
+ }
+ 
+ /// A command list's recorded commands plus metadata captured during recording.
+@@ -510,6 +531,9 @@ pub(crate) struct Recorded {
+     /// Whether any `Cmd::Pipeline` in `cmds` binds a geometry pipeline, letting
+     /// `exec::run` skip `geometry_groups` lookahead scans for non-geometry lists.
+     pub has_geometry: bool,
++    /// Whether any `Cmd::BeginQuery` was recorded in `cmds`, letting `exec::run`
++    /// skip occlusion query pre-scan and zeroing for non-query lists.
++    pub has_queries: bool,
+ }
+ 
+ #[implement(ID3D12GraphicsCommandList7)]
+@@ -537,6 +561,33 @@ pub struct Fence {
+     pub(crate) asked: std::sync::atomic::AtomicU64,
+ }
+ 
++/// Whether hardware occlusion queries (`CreateQueryHeap` + Metal visibility
++/// result counting) are enabled (`VICTORY_D3D12_OCCLUSION=0` disables).
++pub(crate) fn occlusion_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_D3D12_OCCLUSION").map_or(true, |v| v != "0"))
++}
++
++/// An occlusion query heap backed by a shared Metal visibility result buffer of
++/// `(desc.Count + 1) * 8` bytes (the extra trailing 8-byte slot is a scratch
++/// accumulator for queries spanning more than one Metal render pass).
++#[implement(ID3D12QueryHeap)]
++pub struct QueryHeap {
++    pub(crate) device: ID3D12Device2,
++    pub(crate) desc: D3D12_QUERY_HEAP_DESC,
++    pub(crate) gpu: &'static Gpu,
++    pub(crate) buffer: Handle,
++}
++
++impl Drop for QueryHeap {
++    fn drop(&mut self) {
++        private::drop_all(std::ptr::from_ref(self) as usize);
++        if self.buffer != 0 {
++            residency::release(self.gpu, self.buffer);
++        }
++    }
++}
++
+ #[implement(ID3D12DescriptorHeap)]
+ pub struct Heap {
+     pub(crate) device: ID3D12Device2,
+@@ -577,6 +628,10 @@ pub struct Resource {
+     /// A resource of [`tiles`] (a buffer placed in a heap, a reserved
+     /// buffer): what it holds, released when it goes; `None` otherwise.
+     pub(crate) tiles: Option<tiles::Held>,
++    /// Keeps the parent [`memheap::PlacementHeap`] alive until after
++    /// `Resource::drop` retires `self.texture`.
++    #[allow(dead_code)]
++    pub(crate) placed_heap: Option<ID3D12Heap>,
+ }
+ 
+ #[implement(ID3D12RootSignature)]
+diff --git a/crates/victory-d3d12/src/memheap.rs b/crates/victory-d3d12/src/memheap.rs
+index 2e485c0cb3fdec5ca13d436d422baaeccc34c78f..d05c68b6e7320c03ca88416fdf9d0cc5ee684e80 100644
+--- a/crates/victory-d3d12/src/memheap.rs
++++ b/crates/victory-d3d12/src/memheap.rs
+@@ -44,6 +44,7 @@ pub struct MemHeap {
+ 
+ impl Drop for MemHeap {
+     fn drop(&mut self) {
++        crate::private::drop_all(std::ptr::from_ref(self) as usize);
+         if self.owned_wrap != 0
+             && let Some(g) = gpu()
+         {
+@@ -113,6 +114,70 @@ pub(crate) fn open(
+     .into())
+ }
+ 
++/// A real Metal `MTLHeap` (`MTLHeapTypePlacement`, private untracked storage)
++/// created for texture-only `D3D12_HEAP_TYPE_DEFAULT` alias-pool heaps
++/// (`larp-gpu::poolheap`). Overlapping textures placed inside this heap share
++/// the same physical Apple Silicon GPU memory (~700-1,200 MiB savings).
++#[implement(ID3D12Heap)]
++pub struct PlacementHeap {
++    pub(crate) device: ID3D12Device2,
++    pub(crate) desc: D3D12_HEAP_DESC,
++    pub(crate) mtl_heap: Handle,
++    pub(crate) size: u64,
++}
++
++impl Drop for PlacementHeap {
++    fn drop(&mut self) {
++        crate::private::drop_all(std::ptr::from_ref(self) as usize);
++        if self.mtl_heap != 0
++            && let Some(g) = gpu()
++        {
++            residency::release(g, self.mtl_heap);
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum PlacementHeapMode {
++    Off,
++    All,
++    RtDsOnly,
++    NonRtDsOnly,
++}
++
++fn placement_heap_mode() -> PlacementHeapMode {
++    static MODE: OnceLock<PlacementHeapMode> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        match std::env::var("VICTORY_D3D12_PLACEMENT_HEAPS")
++            .ok()
++            .as_deref()
++            .map(str::trim)
++        {
++            Some("1" | "all" | "true") => PlacementHeapMode::All,
++            Some("rtds") => PlacementHeapMode::RtDsOnly,
++            Some("nonrtds") => PlacementHeapMode::NonRtDsOnly,
++            // Off by default: on hosts without DXR Tier 1.1 (e.g. Apple Silicon
++            // via victory-d3d12), larp drops inline-ray-query dispatches, leaving
++            // their alias-pool target textures unwritten. Real MTLHeap aliasing
++            // exposes stale pixels from earlier passes on translucent surfaces.
++            _ => PlacementHeapMode::Off,
++        }
++    })
++}
++
++fn placement_heap_allows(flags: D3D12_HEAP_FLAGS) -> bool {
++    let is_rtds_only = (flags.0 & D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0)
++        == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0;
++    let is_non_rtds_only = (flags.0 & D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0)
++        == D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0;
++    match placement_heap_mode() {
++        PlacementHeapMode::Off => false,
++        PlacementHeapMode::All => true,
++        PlacementHeapMode::RtDsOnly => is_rtds_only,
++        PlacementHeapMode::NonRtDsOnly => is_non_rtds_only,
++    }
++}
++
+ /// A virtual texture/mixed heap created via `ID3D12Device::CreateHeap` for
+ /// `D3D12_HEAP_TYPE_DEFAULT` heaps that allow textures (e.g. D3D12MA texture
+ /// pools in `larp-gpu::texheap`). On Apple Silicon UMA this avoids pinning
+@@ -135,8 +200,11 @@ impl Drop for VirtualHeap {
+ /// a shared `MTLBuffer` so `CreatePlacedResource` + `Map` + `mach_vm_remap`
+ /// (`VICTORY_PHYSICAL_TILES=1`) work with zero copy on UMA.
+ ///
+-/// Texture-capable `D3D12_HEAP_TYPE_DEFAULT` heaps (such as D3D12MA's 64 MiB
+-/// texture pools) are returned as lightweight [`VirtualHeap`] instances.
++/// Texture-only `D3D12_HEAP_TYPE_DEFAULT` alias heaps (without
++/// `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`, e.g. `larp-gpu::poolheap`) are backed
++/// by real Metal [`PlacementHeap`]s so aliased render targets/textures share
++/// physical GPU memory. D3D12MA `CREATE_NOT_ZEROED` 64 MiB texture pools stay
++/// lightweight [`VirtualHeap`] instances so empty slabs are never pinned.
+ pub(crate) fn create(
+     gpu: &'static Gpu,
+     device: ID3D12Device2,
+@@ -154,6 +222,27 @@ pub(crate) fn create(
+         if heap_desc.Alignment == 0 {
+             heap_desc.Alignment = 64 << 10;
+         }
++        let not_zeroed = (desc.Flags.0 & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0) != 0;
++        if !not_zeroed && !allow_buffers && placement_heap_allows(desc.Flags)
++            && let Some(msc) = gpu.msc
++            // SAFETY: our live Metal device.
++            && let Some((mtl_heap, actual_size)) =
++                unsafe { msc.new_placement_heap(gpu.device, desc.SizeInBytes) }
++        {
++            residency::add(mtl_heap);
++            eprintln!(
++                "victory-d3d12: MTLHeap placement alias heap created ({:.1} MiB, flags={:#x})",
++                actual_size as f64 / (1024.0 * 1024.0),
++                desc.Flags.0
++            );
++            return Ok(PlacementHeap {
++                device,
++                desc: heap_desc,
++                mtl_heap,
++                size: actual_size,
++            }
++            .into());
++        }
+         return Ok(VirtualHeap {
+             device,
+             desc: heap_desc,
+@@ -516,9 +605,106 @@ pub(crate) fn placed(
+         wrapped: key,
+         base,
+         tiles: None,
++        placed_heap: None,
++    })
++}
++
++/// A texture placed at `offset` inside a real Metal [`PlacementHeap`].
++pub(crate) fn placed_texture(
++    gpu: &'static Gpu,
++    heap_iface: &ID3D12Heap,
++    heap: &PlacementHeap,
++    offset: u64,
++    desc: &D3D12_RESOURCE_DESC,
++    device: ID3D12Device2,
++) -> windows_core::Result<Resource> {
++    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
++        return Err(E_INVALIDARG.into());
++    }
++    if offset >= heap.size {
++        return Err(E_INVALIDARG.into());
++    }
++    let msc = gpu.msc.ok_or_else(|| windows_core::Error::from(E_NOTIMPL))?;
++    let (info, mips, slices) = textures::describe(desc)?;
++    let mut q = victory_metal::SizeParams {
++        device: heap.mtl_heap,
++        kind: 3,
++        texture_type: info.bits & 0xff,
++        pixel_format: info.pixel_format,
++        width: info.width,
++        height: info.height,
++        depth: info.depth,
++        array_length: info.array_length,
++        mips,
++        samples: desc.SampleDesc.Count.max(1),
++        usage: info.bits >> 24,
++        options: victory_metal::STORAGE_PRIVATE | victory_metal::HAZARD_TRACKED,
++        length: offset,
++        ..Default::default()
++    };
++    // SAFETY: `heap.mtl_heap` is a live placement `MTLHeap`.
++    let Some((texture, texture_id)) = (unsafe { msc.place_texture(&mut q) }) else {
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| {
++            eprintln!(
++                "victory-d3d12: MTLHeap texture placement refused at offset {offset} ({}x{} fmt={:?}, heap={} MiB); caller falls back",
++                info.width,
++                info.height,
++                desc.Format,
++                heap.size >> 20
++            );
++        });
++        return Err(E_OUTOFMEMORY.into());
++    };
++    let mut desc = *desc;
++    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc.MipLevels == 0 {
++        desc.MipLevels = mips as u16;
++    }
++    residency::add(texture);
++    let format = formats::of_resource(&desc).map_or(0, |f| f.metal);
++    Ok(Resource {
++        device,
++        desc,
++        buffer: 0,
++        gpu: 0,
++        cpu: std::ptr::null_mut(),
++        texture,
++        texture_id,
++        mips,
++        slices,
++        format,
++        wrapped: 0,
++        base: 0,
++        tiles: None,
++        placed_heap: Some(heap_iface.clone()),
+     })
+ }
+ 
++impl ID3D12Heap_Impl for PlacementHeap_Impl {
++    fn GetDesc(&self) -> D3D12_HEAP_DESC {
++        self.desc
++    }
++}
++
++impl ID3D12Pageable_Impl for PlacementHeap_Impl {}
++
++impl ID3D12DeviceChild_Impl for PlacementHeap_Impl {
++    fn GetDevice(
++        &self,
++        riid: *const windows_core::GUID,
++        ppvdevice: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        hand_out(self.device.clone(), riid, ppvdevice)
++    }
++}
++
++impl ID3D12Object_Impl for PlacementHeap_Impl {
++    crate::private::private_data!();
++    fn SetName(&self, _name: &windows_core::PCWSTR) -> windows_core::Result<()> {
++        Ok(())
++    }
++}
++
+ impl ID3D12Heap_Impl for VirtualHeap_Impl {
+     fn GetDesc(&self) -> D3D12_HEAP_DESC {
+         self.desc
+@@ -563,32 +749,7 @@ impl ID3D12DeviceChild_Impl for MemHeap_Impl {
+ }
+ 
+ impl ID3D12Object_Impl for MemHeap_Impl {
+-    fn GetPrivateData(
+-        &self,
+-        _guid: *const windows_core::GUID,
+-        _pdatasize: *mut u32,
+-        _pdata: *mut core::ffi::c_void,
+-    ) -> windows_core::Result<()> {
+-        stub("ID3D12Object::GetPrivateData");
+-        Err(E_NOTIMPL.into())
+-    }
+-    fn SetPrivateData(
+-        &self,
+-        _guid: *const windows_core::GUID,
+-        _datasize: u32,
+-        _pdata: *const core::ffi::c_void,
+-    ) -> windows_core::Result<()> {
+-        stub("ID3D12Object::SetPrivateData");
+-        Err(E_NOTIMPL.into())
+-    }
+-    fn SetPrivateDataInterface(
+-        &self,
+-        _guid: *const windows_core::GUID,
+-        _pdata: windows_core::Ref<windows_core::IUnknown>,
+-    ) -> windows_core::Result<()> {
+-        stub("ID3D12Object::SetPrivateDataInterface");
+-        Err(E_NOTIMPL.into())
+-    }
++    crate::private::private_data!();
+     fn SetName(&self, _name: &windows_core::PCWSTR) -> windows_core::Result<()> {
+         Ok(())
+     }
+diff --git a/crates/victory-d3d12/src/repeat.rs b/crates/victory-d3d12/src/repeat.rs
+index 0203e3feea2f0ed67f1f773d4cb87e282684afa0..a6468e486482a6c10710204fb623672778f1bfb8 100644
+--- a/crates/victory-d3d12/src/repeat.rs
++++ b/crates/victory-d3d12/src/repeat.rs
+@@ -502,6 +502,33 @@ fn hashes(cmd: &Cmd) -> (usize, u64, u64) {
+             );
+             8
+         }
++        Cmd::BeginQuery { heap, kind, index } => {
++            both(&mut whole, &mut shape, 33 | (u64::from(kind.0 as u32) << 8));
++            both(&mut whole, &mut shape, heap.as_raw() as u64);
++            mix(&mut whole, u64::from(*index));
++            0
++        }
++        Cmd::EndQuery { heap, kind, index } => {
++            both(&mut whole, &mut shape, 34 | (u64::from(kind.0 as u32) << 8));
++            both(&mut whole, &mut shape, heap.as_raw() as u64);
++            mix(&mut whole, u64::from(*index));
++            0
++        }
++        Cmd::ResolveQueryData {
++            heap,
++            kind,
++            start,
++            count,
++            dst,
++            dst_offset,
++        } => {
++            both(&mut whole, &mut shape, 35 | (u64::from(kind.0 as u32) << 8));
++            both(&mut whole, &mut shape, heap.as_raw() as u64);
++            both(&mut whole, &mut shape, dst.as_raw() as u64);
++            mix(&mut whole, u64::from(*start) | (u64::from(*count) << 32));
++            mix(&mut whole, *dst_offset);
++            8
++        }
+     };
+     (kind, whole, shape)
+ }
+diff --git a/crates/victory-d3d12/src/resource.rs b/crates/victory-d3d12/src/resource.rs
+index 27f315b6d0008a15b4699860a54dac6d5fe83248..2fed4c6b336add34dbd9dac229e6ec6e3d107714 100644
+--- a/crates/victory-d3d12/src/resource.rs
++++ b/crates/victory-d3d12/src/resource.rs
+@@ -32,6 +32,7 @@ pub(crate) fn committed(
+             wrapped: 0,
+             base: 0,
+             tiles: None,
++            placed_heap: None,
+         });
+     }
+     recycle::note_site(desc.Width);
+@@ -78,6 +79,7 @@ pub(crate) fn committed(
+         wrapped: 0,
+         base: 0,
+         tiles: None,
++        placed_heap: None,
+     })
+ }
+ 
+@@ -119,7 +121,7 @@ pub(crate) fn allocation(gpu: &Gpu, desc: &D3D12_RESOURCE_DESC) -> Option<(u64,
+         q.mips = mips;
+         q.samples = desc.SampleDesc.Count.max(1);
+         q.usage = info.bits >> 24;
+-        q.options = info.options;
++        q.options = victory_metal::STORAGE_PRIVATE | victory_metal::HAZARD_TRACKED;
+     }
+     // SAFETY: our live device.
+     let metal = gpu.msc.and_then(|m| unsafe { m.size_and_align(&mut q) });
+diff --git a/crates/victory-d3d12/src/stubs.rs b/crates/victory-d3d12/src/stubs.rs
+index d27693b6899140fce94133aaa29eeffd28a712d3..86e8a6392db5a55121175124e1a9b5b88ffcf145 100644
+--- a/crates/victory-d3d12/src/stubs.rs
++++ b/crates/victory-d3d12/src/stubs.rs
+@@ -79,15 +79,7 @@ impl ID3D12Device_Impl for Device_Impl {
+         let started = std::time::Instant::now();
+         let pipeline = graphics::pipeline(self.gpu, &d, self.device2())?;
+         submit::made_pipeline(started);
+-        let depth_disabled = !d.depth.DepthEnable.as_bool() && !d.depth.StencilEnable.as_bool();
+         let p: ID3D12PipelineState = pipeline.into();
+-        if let Ok(po) = p.cast_object_ref::<Pipeline>() {
+-            draw::note_depth_disabled(
+-                std::ptr::from_ref(po) as usize,
+-                depth_disabled,
+-                windows_core::Interface::downgrade(&p).ok(),
+-            );
+-        }
+         hand_out(p, riid, pppipelinestate)
+     }
+     fn CreateComputePipelineState(
+@@ -112,9 +104,6 @@ impl ID3D12Device_Impl for Device_Impl {
+         let pipeline = pipeline::compute(self.gpu, dxil, &root.parsed, self.device2());
+         submit::made_pipeline(started);
+         let p: ID3D12PipelineState = pipeline?.into();
+-        if let Ok(po) = p.cast_object_ref::<Pipeline>() {
+-            draw::forget_depth_disabled(std::ptr::from_ref(po) as usize);
+-        }
+         hand_out(p, riid, pppipelinestate)
+     }
+     fn CreateCommandList(
+@@ -559,6 +548,11 @@ impl ID3D12Device_Impl for Device_Impl {
+             let r: ID3D12Resource = tiles::placed(heap, heapoffset, &desc, self.device2())?.into();
+             return hand_out(r, riid, ppvresource);
+         }
++        if let Ok(pheap) = heap.cast_object_ref::<memheap::PlacementHeap>() {
++            let r = memheap::placed_texture(self.gpu, heap, pheap, heapoffset, &desc, self.device2())?;
++            let r: ID3D12Resource = r.into();
++            return hand_out(r, riid, ppvresource);
++        }
+         if let Ok(vheap) = heap.cast_object_ref::<memheap::VirtualHeap>() {
+             if heapoffset > vheap.desc.SizeInBytes {
+                 return Err(E_INVALIDARG.into());
+@@ -689,8 +683,40 @@ impl ID3D12Device_Impl for Device_Impl {
+         riid: *const windows_core::GUID,
+         ppvheap: *mut *mut core::ffi::c_void,
+     ) -> windows_core::Result<()> {
+-        stub("ID3D12Device::CreateQueryHeap");
+-        Err(E_NOTIMPL.into())
++        if !occlusion_enabled() {
++            stub("ID3D12Device::CreateQueryHeap");
++            return Err(E_NOTIMPL.into());
++        }
++        // SAFETY: by the caller.
++        let desc = unsafe { pdesc.as_ref() }
++            .copied()
++            .ok_or(windows_core::Error::from(E_INVALIDARG))?;
++        if desc.Type != D3D12_QUERY_HEAP_TYPE_OCCLUSION {
++            stub("ID3D12Device::CreateQueryHeap (non-occlusion)");
++            return Err(E_NOTIMPL.into());
++        }
++        if desc.Count == 0 {
++            return Err(E_INVALIDARG.into());
++        }
++        // Allocate (Count + 1) * 8 bytes; the final 8-byte slot is scratch space
++        // for accumulating counts if a query spans >1 Metal render pass.
++        let bytes = (u64::from(desc.Count) + 1) * 8;
++        let (buffer, _gpu, cpu) = self
++            .gpu
++            .wm
++            .new_buffer(self.gpu.device, bytes, victory_metal::STORAGE_SHARED)
++            .ok_or(windows_core::Error::from(E_OUTOFMEMORY))?;
++        // SAFETY: freshly allocated shared buffer of `bytes`.
++        unsafe { std::ptr::write_bytes(cpu, 0, bytes as usize) };
++        residency::add(buffer);
++        let h: ID3D12QueryHeap = QueryHeap {
++            device: self.device2(),
++            desc,
++            gpu: self.gpu,
++            buffer,
++        }
++        .into();
++        hand_out(h, riid, ppvheap)
+     }
+     fn SetStablePowerState(&self, enable: windows_core::BOOL) -> windows_core::Result<()> {
+         stub("ID3D12Device::SetStablePowerState");
+@@ -800,23 +826,12 @@ impl ID3D12Device2_Impl for Device_Impl {
+             let pipeline = pipeline::compute(self.gpu, d.cs, &root.parsed, self.device2());
+             submit::made_pipeline(started);
+             let p: ID3D12PipelineState = pipeline?.into();
+-            if let Ok(po) = p.cast_object_ref::<Pipeline>() {
+-                draw::forget_depth_disabled(std::ptr::from_ref(po) as usize);
+-            }
+             return hand_out(p, riid, pppipelinestate);
+         }
+         let started = std::time::Instant::now();
+         let pipeline = graphics::pipeline(self.gpu, &d, self.device2())?;
+         submit::made_pipeline(started);
+-        let depth_disabled = !d.depth.DepthEnable.as_bool() && !d.depth.StencilEnable.as_bool();
+         let p: ID3D12PipelineState = pipeline.into();
+-        if let Ok(po) = p.cast_object_ref::<Pipeline>() {
+-            draw::note_depth_disabled(
+-                std::ptr::from_ref(po) as usize,
+-                depth_disabled,
+-                windows_core::Interface::downgrade(&p).ok(),
+-            );
+-        }
+         hand_out(p, riid, pppipelinestate)
+     }
+ }
+@@ -1519,6 +1534,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
+             Some(rec) => {
+                 rec.cmds.clear();
+                 rec.has_geometry = false;
++                rec.has_queries = false;
+             }
+             // Still being encoded: a list of its own from here on.
+             None => *rec = std::sync::Arc::new(Recorded::default()),
+@@ -2100,7 +2116,20 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
+         r#type: D3D12_QUERY_TYPE,
+         index: u32,
+     ) {
+-        stub("ID3D12GraphicsCommandList::BeginQuery");
++        if !matches!(
++            r#type,
++            D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION
++        ) {
++            stub("ID3D12GraphicsCommandList::BeginQuery (non-occlusion)");
++            return;
++        }
++        if let Some(heap) = pqueryheap.as_ref() {
++            self.push(Cmd::BeginQuery {
++                heap: heap.clone(),
++                kind: r#type,
++                index,
++            });
++        }
+     }
+     fn EndQuery(
+         &self,
+@@ -2108,7 +2137,20 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
+         r#type: D3D12_QUERY_TYPE,
+         index: u32,
+     ) {
+-        stub("ID3D12GraphicsCommandList::EndQuery");
++        if !matches!(
++            r#type,
++            D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION
++        ) {
++            stub("ID3D12GraphicsCommandList::EndQuery (non-occlusion)");
++            return;
++        }
++        if let Some(heap) = pqueryheap.as_ref() {
++            self.push(Cmd::EndQuery {
++                heap: heap.clone(),
++                kind: r#type,
++                index,
++            });
++        }
+     }
+     fn ResolveQueryData(
+         &self,
+@@ -2119,7 +2161,26 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
+         pdestinationbuffer: windows_core::Ref<ID3D12Resource>,
+         aligneddestinationbufferoffset: u64,
+     ) {
+-        stub("ID3D12GraphicsCommandList::ResolveQueryData");
++        if !matches!(
++            r#type,
++            D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION
++        ) {
++            stub("ID3D12GraphicsCommandList::ResolveQueryData (non-occlusion)");
++            return;
++        }
++        if numqueries == 0 {
++            return;
++        }
++        if let (Some(heap), Some(dst)) = (pqueryheap.as_ref(), pdestinationbuffer.as_ref()) {
++            self.push(Cmd::ResolveQueryData {
++                heap: heap.clone(),
++                kind: r#type,
++                start: startindex,
++                count: numqueries,
++                dst: dst.clone(),
++                dst_offset: aligneddestinationbufferoffset,
++            });
++        }
+     }
+     fn SetPredication(
+         &self,
+@@ -2691,12 +2752,51 @@ impl ID3D12GraphicsCommandList7_Impl for List_Impl {
+         }
+         // SAFETY: caller passes `numbarriergroups` valid `D3D12_BARRIER_GROUP` structs.
+         let groups = unsafe { std::slice::from_raw_parts(pbarriergroups, numbarriergroups as usize) };
+-        if let Some(aliasing) = classify_enhanced_barriers(groups) {
++        let mut classified = classify_enhanced_barriers(groups);
++        // Any transition to/from UNDEFINED or with DISCARD on a resource placed
++        // inside a real Metal `PlacementHeap` marks physical alias reuse: force a
++        // full aliasing barrier even when SyncBefore or SyncAfter is NONE so
++        // deferred clears flush and concurrent compute / merged blit encoders
++        // cannot overlap across aliased textures.
++        if classified != Some(true) && enhanced_barriers_alias_placed_heap(groups) {
++            classified = Some(true);
++        }
++        if let Some(aliasing) = classified {
+             self.push(Cmd::Barrier { aliasing });
+         }
+     }
+ }
+ 
++/// Returns true if any texture barrier in `groups` transitions a [`memheap::PlacementHeap`]-
++/// backed resource with `DISCARD` or `LayoutBefore`/`LayoutAfter == UNDEFINED`.
++fn enhanced_barriers_alias_placed_heap(groups: &[D3D12_BARRIER_GROUP]) -> bool {
++    for g in groups {
++        if g.Type != D3D12_BARRIER_TYPE_TEXTURE || g.NumBarriers == 0 {
++            continue;
++        }
++        // SAFETY: union variant matches `D3D12_BARRIER_TYPE_TEXTURE`.
++        let ptr = unsafe { g.Anonymous.pTextureBarriers };
++        if ptr.is_null() {
++            continue;
++        }
++        // SAFETY: caller passes `NumBarriers` texture barriers.
++        let texs = unsafe { std::slice::from_raw_parts(ptr, g.NumBarriers as usize) };
++        for b in texs {
++            let alias_op = (b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0) != 0
++                || b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED
++                || b.LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED;
++            if !alias_op {
++                continue;
++            }
++            let res: Option<&ID3D12Resource> = b.pResource.as_ref();
++            if resource::of(res).is_some_and(|r| r.placed_heap.is_some()) {
++                return true;
++            }
++        }
++    }
++    false
++}
++
+ impl ID3D12Object_Impl for Fence_Impl {
+     fn GetPrivateData(
+         &self,
+@@ -2991,6 +3091,27 @@ impl ID3D12PipelineState_Impl for Pipeline_Impl {
+     }
+ }
+ 
++impl ID3D12Object_Impl for QueryHeap_Impl {
++    crate::private::private_data!();
++    fn SetName(&self, _name: &windows_core::PCWSTR) -> windows_core::Result<()> {
++        Ok(())
++    }
++}
++
++impl ID3D12DeviceChild_Impl for QueryHeap_Impl {
++    fn GetDevice(
++        &self,
++        riid: *const windows_core::GUID,
++        ppvdevice: *mut *mut core::ffi::c_void,
++    ) -> windows_core::Result<()> {
++        hand_out(self.device.clone(), riid, ppvdevice)
++    }
++}
++
++impl ID3D12Pageable_Impl for QueryHeap_Impl {}
++
++impl ID3D12QueryHeap_Impl for QueryHeap_Impl {}
++
+ #[cfg(test)]
+ mod barrier_tests {
+     use super::*;
+diff --git a/crates/victory-d3d12/src/submit.rs b/crates/victory-d3d12/src/submit.rs
+index 9eb4ba57e271dae5d3a40a5858bc6be9b66d9ee1..fe296c0e92ba922b048192395c6701fcd843a408 100644
+--- a/crates/victory-d3d12/src/submit.rs
++++ b/crates/victory-d3d12/src/submit.rs
+@@ -334,6 +334,9 @@ pub(crate) struct Batch {
+     pub bound_pool: Option<Box<draw::Bound>>,
+     /// Per-batch monotonic generation for root-argument deduplication.
+     generation: u64,
++    /// Per-batch monotonic ID for render passes (used by occlusion queries to
++    /// detect when an open query spans multiple Metal render passes).
++    render_pass_seq: u64,
+     /// The fence the open encoder updates at its end (`order`).
+     update: Handle,
+     /// The command buffer holds recorded Metal work of this label, timed
+@@ -387,6 +390,7 @@ impl Batch {
+             waits_scratch: Vec::new(),
+             bound_pool: None,
+             generation: 1,
++            render_pass_seq: 1,
+             update: 0,
+             timed: None,
+             detail: false,
+@@ -431,6 +435,14 @@ impl Batch {
+         g
+     }
+ 
++    /// Monotonic per-batch non-zero render pass identifier.
++    #[inline]
++    pub(crate) fn next_render_pass_id(&mut self) -> u64 {
++        let id = self.render_pass_seq;
++        self.render_pass_seq += 1;
++        id
++    }
++
+     /// Whether encoder commands (fences, blits, draws, dispatches) are
+     /// batched into per-encoder [`cmds::Cmds`] buffers.
+     #[inline]
+@@ -713,7 +725,11 @@ impl Batch {
+     /// everything before them (`order`).
+     pub(crate) fn barrier(&mut self, aliasing: bool) {
+         add(S::Barriers, 1);
+-        let blit_stays = !aliasing && copy_encoders_merge();
++        if aliasing {
++            self.full_barrier();
++            return;
++        }
++        let blit_stays = copy_encoders_merge();
+         self.order_barrier(blit_stays);
+     }
+ 
+diff --git a/crates/victory-d3d12/src/tiles.rs b/crates/victory-d3d12/src/tiles.rs
+index 93ccd0b6e65c02615960c6aed2118dc7d51b64ec..c3f04b9a2aba336a376bd4993cb2430203ed097a 100644
+--- a/crates/victory-d3d12/src/tiles.rs
++++ b/crates/victory-d3d12/src/tiles.rs
+@@ -309,6 +309,7 @@ pub(crate) fn placed(
+         wrapped: 0,
+         base: offset,
+         tiles: Some(Box::new(Placed(heap.clone()))),
++        placed_heap: None,
+     })
+ }
+ 
+diff --git a/crates/victory-d3d12/src/tiles/reserved.rs b/crates/victory-d3d12/src/tiles/reserved.rs
+index 8afb1dd45df96d590cbbb297a0d71f740621772a..7e0c4fb5cba20eae8bf09b21978145b08b1a8f0f 100644
+--- a/crates/victory-d3d12/src/tiles/reserved.rs
++++ b/crates/victory-d3d12/src/tiles/reserved.rs
+@@ -411,6 +411,7 @@ pub(crate) fn create(
+             api,
+             map: Mutex::new(BTreeMap::new()),
+         })),
++        placed_heap: None,
+     })
+ }
+ 
+diff --git a/crates/victory-d3d12/tests/occlusion.rs b/crates/victory-d3d12/tests/occlusion.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..64adf25fbb4272aea260302534af4e9971873f4f
+--- /dev/null
++++ b/crates/victory-d3d12/tests/occlusion.rs
+@@ -0,0 +1,409 @@
++//! Integration tests for hardware occlusion queries (`CreateQueryHeap`,
++//! `BeginQuery`, `EndQuery`, `ResolveQueryData`) backed by Metal visibility
++//! result counting (`MTLVisibilityResultModeCounting` / `Boolean`).
++
++#![cfg(windows)]
++
++use windows::Win32::Foundation::RECT;
++use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
++use windows::Win32::Graphics::Direct3D::{
++    D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
++};
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
++use windows::core::{Interface, PCSTR, s};
++
++fn device() -> Option<ID3D12Device> {
++    let mut out = std::ptr::null_mut();
++    // SAFETY: our own D3D12CreateDevice with a valid out-pointer.
++    let hr = unsafe {
++        victory_d3d12::D3D12CreateDevice(
++            std::ptr::null_mut(),
++            D3D_FEATURE_LEVEL_12_0,
++            &ID3D12Device::IID,
++            &mut out,
++        )
++    };
++    // SAFETY: on success `out` is an ID3D12Device we own.
++    (hr.is_ok() && !out.is_null()).then(|| unsafe { ID3D12Device::from_raw(out) })
++}
++
++fn compile(source: &str, profile: PCSTR) -> ID3DBlob {
++    let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
++    // SAFETY: source and names live through the call.
++    let made = unsafe {
++        D3DCompile(
++            source.as_ptr().cast(),
++            source.len(),
++            s!("occlusion"),
++            None,
++            None,
++            s!("main"),
++            profile,
++            0,
++            0,
++            &mut code,
++            Some(&mut errors),
++        )
++    };
++    if let Err(e) = made {
++        let text = errors.map(|b| unsafe {
++            String::from_utf8_lossy(std::slice::from_raw_parts(
++                b.GetBufferPointer().cast::<u8>(),
++                b.GetBufferSize(),
++            ))
++            .into_owned()
++        });
++        panic!("{e}: {text:?}");
++    }
++    code.expect("bytecode")
++}
++
++fn make_pso(
++    device: &ID3D12Device,
++    root: &ID3D12RootSignature,
++    vs: &ID3DBlob,
++    ps: &ID3DBlob,
++) -> ID3D12PipelineState {
++    // SAFETY: valid blobs and root signature for the call.
++    unsafe {
++        let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
++        rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++            pRootSignature: std::mem::transmute_copy(root),
++            VS: D3D12_SHADER_BYTECODE {
++                pShaderBytecode: vs.GetBufferPointer(),
++                BytecodeLength: vs.GetBufferSize(),
++            },
++            PS: D3D12_SHADER_BYTECODE {
++                pShaderBytecode: ps.GetBufferPointer(),
++                BytecodeLength: ps.GetBufferSize(),
++            },
++            BlendState: D3D12_BLEND_DESC {
++                RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC {
++                    RenderTargetWriteMask: 0xF,
++                    ..Default::default()
++                }; 8],
++                ..Default::default()
++            },
++            SampleMask: u32::MAX,
++            RasterizerState: D3D12_RASTERIZER_DESC {
++                FillMode: D3D12_FILL_MODE_SOLID,
++                CullMode: D3D12_CULL_MODE_NONE,
++                ..Default::default()
++            },
++            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
++                DepthEnable: true.into(),
++                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
++                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
++                ..Default::default()
++            },
++            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++            NumRenderTargets: 1,
++            RTVFormats: rtv_formats,
++            DSVFormat: DXGI_FORMAT_D32_FLOAT,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            ..Default::default()
++        };
++        let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc).unwrap();
++        // Prevent double-release of borrowed pRootSignature copy.
++        std::mem::forget(desc.pRootSignature);
++        pso
++    }
++}
++
++#[test]
++fn occlusion_queries_count_visible_occluded_zero_draw_binary_and_multipass() {
++    let Some(device) = device() else {
++        eprintln!("no Metal device (winemetal not installed): skipped");
++        return;
++    };
++    const SIZE: u32 = 16;
++    const PIXELS: u64 = (SIZE * SIZE) as u64;
++
++    // 32-bit root constant `z` sets the full-screen triangle's NDC depth.
++    const VS: &str = r#"
++cbuffer Depth : register(b0) { float z; };
++float4 main(uint id : SV_VertexID) : SV_Position {
++    float2 uv = float2((id << 1) & 2, id & 2);
++    return float4(uv * float2(2, -2) + float2(-1, 1), z, 1);
++}
++"#;
++    const PS: &str = "float4 main() : SV_Target { return float4(1, 1, 1, 1); }";
++
++    let (vs, ps) = (compile(VS, s!("vs_5_1")), compile(PS, s!("ps_5_1")));
++    // SAFETY: plain D3D12 setup, execution, and readback.
++    unsafe {
++        let param = D3D12_ROOT_PARAMETER {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++            Anonymous: D3D12_ROOT_PARAMETER_0 {
++                Constants: D3D12_ROOT_CONSTANTS {
++                    ShaderRegister: 0,
++                    RegisterSpace: 0,
++                    Num32BitValues: 1,
++                },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
++        };
++        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
++            NumParameters: 1,
++            pParameters: &param,
++            ..Default::default()
++        };
++        let mut blob: Option<ID3DBlob> = None;
++        victory_d3d12::D3D12SerializeRootSignature(
++            &rs_desc,
++            D3D_ROOT_SIGNATURE_VERSION_1_0,
++            &mut blob,
++            std::ptr::null_mut(),
++        )
++        .ok()
++        .unwrap();
++        let blob = blob.unwrap();
++        let root: ID3D12RootSignature = device
++            .CreateRootSignature(
++                0,
++                std::slice::from_raw_parts(
++                    blob.GetBufferPointer().cast::<u8>(),
++                    blob.GetBufferSize(),
++                ),
++            )
++            .unwrap();
++        let pso = make_pso(&device, &root, &vs, &ps);
++
++        let mut color: Option<ID3D12Resource> = None;
++        device
++            .CreateCommittedResource(
++                &D3D12_HEAP_PROPERTIES {
++                    Type: D3D12_HEAP_TYPE_DEFAULT,
++                    ..Default::default()
++                },
++                D3D12_HEAP_FLAG_NONE,
++                &D3D12_RESOURCE_DESC {
++                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                    Width: u64::from(SIZE),
++                    Height: SIZE,
++                    DepthOrArraySize: 1,
++                    MipLevels: 1,
++                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++                    SampleDesc: DXGI_SAMPLE_DESC {
++                        Count: 1,
++                        Quality: 0,
++                    },
++                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++                    ..Default::default()
++                },
++                D3D12_RESOURCE_STATE_RENDER_TARGET,
++                None,
++                &mut color,
++            )
++            .unwrap();
++        let color = color.unwrap();
++
++        let mut depth: Option<ID3D12Resource> = None;
++        device
++            .CreateCommittedResource(
++                &D3D12_HEAP_PROPERTIES {
++                    Type: D3D12_HEAP_TYPE_DEFAULT,
++                    ..Default::default()
++                },
++                D3D12_HEAP_FLAG_NONE,
++                &D3D12_RESOURCE_DESC {
++                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                    Width: u64::from(SIZE),
++                    Height: SIZE,
++                    DepthOrArraySize: 1,
++                    MipLevels: 1,
++                    Format: DXGI_FORMAT_D32_FLOAT,
++                    SampleDesc: DXGI_SAMPLE_DESC {
++                        Count: 1,
++                        Quality: 0,
++                    },
++                    Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
++                    ..Default::default()
++                },
++                D3D12_RESOURCE_STATE_DEPTH_WRITE,
++                None,
++                &mut depth,
++            )
++            .unwrap();
++        let depth = depth.unwrap();
++
++        let rtv_heap: ID3D12DescriptorHeap = device
++            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
++                NumDescriptors: 1,
++                ..Default::default()
++            })
++            .unwrap();
++        let dsv_heap: ID3D12DescriptorHeap = device
++            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
++                NumDescriptors: 1,
++                ..Default::default()
++            })
++            .unwrap();
++        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
++        let dsv = dsv_heap.GetCPUDescriptorHandleForHeapStart();
++        device.CreateRenderTargetView(&color, None, rtv);
++        device.CreateDepthStencilView(&depth, None, dsv);
++
++        const SLOTS: u32 = 8;
++        let mut qheap: Option<ID3D12QueryHeap> = None;
++        device
++            .CreateQueryHeap(
++                &D3D12_QUERY_HEAP_DESC {
++                    Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION,
++                    Count: SLOTS,
++                    NodeMask: 0,
++                },
++                &mut qheap,
++            )
++            .unwrap();
++        let qheap = qheap.unwrap();
++
++        let mut readback: Option<ID3D12Resource> = None;
++        device
++            .CreateCommittedResource(
++                &D3D12_HEAP_PROPERTIES {
++                    Type: D3D12_HEAP_TYPE_READBACK,
++                    ..Default::default()
++                },
++                D3D12_HEAP_FLAG_NONE,
++                &D3D12_RESOURCE_DESC {
++                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                    Width: u64::from(SLOTS) * 8,
++                    Height: 1,
++                    DepthOrArraySize: 1,
++                    MipLevels: 1,
++                    SampleDesc: DXGI_SAMPLE_DESC {
++                        Count: 1,
++                        Quality: 0,
++                    },
++                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                    ..Default::default()
++                },
++                D3D12_RESOURCE_STATE_COPY_DEST,
++                None,
++                &mut readback,
++            )
++            .unwrap();
++        let readback = readback.unwrap();
++
++        let queue: ID3D12CommandQueue = device
++            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
++            .unwrap();
++        let alloc: ID3D12CommandAllocator = device
++            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
++            .unwrap();
++        let list: ID3D12GraphicsCommandList = device
++            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&pso))
++            .unwrap();
++        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++        let event = CreateEventW(None, false, false, None).unwrap();
++
++        let vp = D3D12_VIEWPORT {
++            TopLeftX: 0.0,
++            TopLeftY: 0.0,
++            Width: SIZE as f32,
++            Height: SIZE as f32,
++            MinDepth: 0.0,
++            MaxDepth: 1.0,
++        };
++        let sc = RECT {
++            left: 0,
++            top: 0,
++            right: SIZE as i32,
++            bottom: SIZE as i32,
++        };
++
++        let draw_at_z = |list: &ID3D12GraphicsCommandList, z: f32| {
++            list.SetGraphicsRoot32BitConstant(0, z.to_bits(), 0);
++            list.DrawInstanced(3, 1, 0, 0);
++        };
++
++        // Submission 1: dirty slot 2 with visible pixels so Submission 2 proves
++        // zero-draw queries reset their slot to 0.
++        list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
++        list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
++        list.SetGraphicsRootSignature(&root);
++        list.RSSetViewports(&[vp]);
++        list.RSSetScissorRects(&[sc]);
++        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        list.BeginQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 2);
++        draw_at_z(&list, 0.5);
++        list.EndQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 2);
++        list.Close().unwrap();
++        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
++        queue.Signal(&fence, 1).unwrap();
++        fence.SetEventOnCompletion(1, event).unwrap();
++        WaitForSingleObject(event, INFINITE);
++
++        // Submission 2: exercise all occlusion query cases in one command list.
++        list.Reset(&alloc, Some(&pso)).unwrap();
++        list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
++        list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
++        list.SetGraphicsRootSignature(&root);
++        list.RSSetViewports(&[vp]);
++        list.RSSetScissorRects(&[sc]);
++        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++
++        // Slot 0: visible draw at z=0.5 -> 256 samples.
++        list.BeginQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 0);
++        draw_at_z(&list, 0.5);
++        list.EndQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 0);
++
++        // Unqueried draw at z=0.45 in the same pass must NOT add to slot 0.
++        draw_at_z(&list, 0.45);
++
++        // Slot 1: occluded draw at z=0.8 (behind z=0.45) -> 0 samples.
++        list.BeginQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 1);
++        draw_at_z(&list, 0.8);
++        list.EndQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 1);
++
++        // Slot 2: zero-draw query (previously 256 in Submission 1) -> must resolve to 0.
++        list.BeginQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 2);
++        list.EndQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 2);
++
++        // Slot 3: two passing draws in 1 pass (z=0.4 then z=0.3) -> 256 + 256 = 512.
++        list.BeginQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 3);
++        draw_at_z(&list, 0.4);
++        draw_at_z(&list, 0.3);
++        list.EndQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 3);
++
++        // Slot 4: binary occlusion (z=0.2 passes) -> 1.
++        list.BeginQuery(&qheap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 4);
++        draw_at_z(&list, 0.2);
++        list.EndQuery(&qheap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 4);
++
++        // Slot 5: multi-pass occlusion query spanning TWO Metal render passes
++        // (separated by ClearDepthStencilView -> splits pass) -> 256 + 256 = 512.
++        list.BeginQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 5);
++        draw_at_z(&list, 0.1);
++        list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
++        draw_at_z(&list, 0.5);
++        list.EndQuery(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 5);
++
++        list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_OCCLUSION, 0, 6, &readback, 0);
++        list.Close().unwrap();
++        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
++        queue.Signal(&fence, 2).unwrap();
++        fence.SetEventOnCompletion(2, event).unwrap();
++        WaitForSingleObject(event, INFINITE);
++
++        let mut mapped = std::ptr::null_mut();
++        readback.Map(0, None, Some(&mut mapped)).unwrap();
++        let results = std::slice::from_raw_parts(mapped.cast::<u64>(), 6);
++        assert_eq!(results[0], PIXELS, "slot 0 visible draw (unqueried follow-up excluded)");
++        assert_eq!(results[1], 0, "slot 1 occluded draw must be 0");
++        assert_eq!(results[2], 0, "slot 2 zero-draw query must reset stale value to 0");
++        assert_eq!(results[3], PIXELS * 2, "slot 3 two draws in 1 pass must accumulate");
++        assert_eq!(results[4], 1, "slot 4 binary occlusion must be 1");
++        assert_eq!(results[5], PIXELS * 2, "slot 5 multi-pass query must accumulate across passes");
++        readback.Unmap(0, None);
++    }
++}
+diff --git a/crates/victory-metal/src/lib.rs b/crates/victory-metal/src/lib.rs
+index 028b8380738e52869aedc102198ebf1cc23e0e23..9964170c5a7c57a42716eeac50463744599c2e58 100644
+--- a/crates/victory-metal/src/lib.rs
++++ b/crates/victory-metal/src/lib.rs
+@@ -53,6 +53,8 @@ pub const STORAGE_SHARED: u64 = 0;
+ pub const STORAGE_PRIVATE: u64 = 32;
+ /// `WMTResourceOptions`: hazards not tracked by Metal (we place barriers).
+ pub const HAZARD_UNTRACKED: u64 = 256;
++/// `WMTResourceOptions`: hazards explicitly tracked by Metal (`MTLResourceHazardTrackingModeTracked`).
++pub const HAZARD_TRACKED: u64 = 512;
+ 
+ /// `WMTBufferInfo`: with `memory.ptr` set, the buffer is made over that
+ /// memory without a copy (`newBufferWithBytesNoCopy`); its GPU address comes
+@@ -1919,6 +1921,36 @@ impl Msc {
+         (unsafe { f((&raw mut *p).cast()) } == 0).then_some((p.size, p.align))
+     }
+ 
++    /// Creates a private untracked `MTLHeapTypePlacement` Metal heap of `size`
++    /// bytes on `device`, returning `(mtl_heap, allocated_size)`.
++    ///
++    /// # Safety
++    /// `device` is a live Metal device.
++    pub unsafe fn new_placement_heap(&self, device: Handle, size: u64) -> Option<(Handle, u64)> {
++        let mut p = SizeParams {
++            device,
++            kind: 2,
++            options: STORAGE_PRIVATE | HAZARD_TRACKED,
++            length: size,
++            ..Default::default()
++        };
++        // SAFETY: by the caller.
++        unsafe { self.size_and_align(&mut p) }
++    }
++
++    /// Places a texture described by `p` (with `p.device = mtl_heap`,
++    /// `p.length = offset`, `p.kind = 3`) inside `mtl_heap`, returning
++    /// `(mtl_texture, gpu_resource_id)`.
++    ///
++    /// # Safety
++    /// `p.device` is a live placement `MTLHeap`.
++    pub unsafe fn place_texture(&self, p: &mut SizeParams) -> Option<(Handle, u64)> {
++        p.kind = 3;
++        p.options = STORAGE_PRIVATE | HAZARD_UNTRACKED;
++        // SAFETY: by the caller.
++        unsafe { self.size_and_align(p) }
++    }
++
+     /// The Metal library of `source`, compiled by Metal on the Mac side
+     /// (`newLibraryWithSource:`, which needs no Xcode) and owned by the
+     /// caller; or why not.
+diff --git a/crates/victory-metal/src/render.rs b/crates/victory-metal/src/render.rs
+index 6ca668f0cd3c65a6f53df61b99abd2f6377eab3b..38bdbfbdac1d7b164e6e08a8fb8ba007fd5196b9 100644
+--- a/crates/victory-metal/src/render.rs
++++ b/crates/victory-metal/src/render.rs
+@@ -19,6 +19,7 @@ pub mod cmd {
+     pub const SET_PSO: u16 = 15;
+     pub const SET_DSSO: u16 = 16;
+     pub const SET_BLEND_FACTOR_AND_STENCIL_REF: u16 = 17;
++    pub const SET_VISIBILITY_RESULT_MODE: u16 = 18;
+     pub const DRAW: u16 = 19;
+     pub const DRAW_INDEXED: u16 = 20;
+     pub const DRAW_INDIRECT: u16 = 21;
+@@ -29,6 +30,13 @@ pub mod cmd {
+     pub const UPDATE_FENCE: u16 = 34;
+ }
+ 
++/// `WMTVisibilityResultMode` (`MTLVisibilityResultMode`).
++pub mod visibility {
++    pub const DISABLED: u8 = 0;
++    pub const BOOLEAN: u8 = 1;
++    pub const COUNTING: u8 = 2;
++}
++
+ /// `WMTRenderStages`.
+ pub mod stage {
+     pub const VERTEX: u8 = 1;
+@@ -201,6 +209,14 @@ pub struct SetBlendColor {
+     pub stencil_ref: u8,
+ }
+ 
++/// `wmtcmd_render_setvisibilityresultmode`.
++#[repr(C)]
++pub struct SetVisibilityResultMode {
++    pub base: CmdBase,
++    pub offset: u64,
++    pub mode: u8,
++}
++
+ /// `wmtcmd_render_draw` (`WMTPrimitiveType` in `primitive_type`).
+ #[repr(C)]
+ pub struct Draw {
+@@ -333,6 +349,9 @@ const _: () = {
+     assert!(size_of::<SetPso>() == 24);
+     assert!(size_of::<SetDsso>() == 32);
+     assert!(size_of::<SetBlendColor>() == 40);
++    assert!(size_of::<SetVisibilityResultMode>() == 32);
++    assert!(std::mem::offset_of!(SetVisibilityResultMode, offset) == 16);
++    assert!(std::mem::offset_of!(SetVisibilityResultMode, mode) == 24);
+     assert!(size_of::<Draw>() == 48);
+     assert!(std::mem::offset_of!(Draw, instance_count) == 40);
+     assert!(size_of::<DrawIndexed>() == 64);
+@@ -375,6 +394,7 @@ commands!(
+     SetPso,
+     SetDsso,
+     SetBlendColor,
++    SetVisibilityResultMode,
+     Draw,
+     DrawIndexed,
+     DrawMesh,
+diff --git a/crates/victorymsc-unix/src/archive.rs b/crates/victorymsc-unix/src/archive.rs
+index b993001908fc0c6de2e371486925e58bc5ad2cce..0f4cffd82c9b1b3362b4c94258947a80b24e2186 100644
+--- a/crates/victorymsc-unix/src/archive.rs
++++ b/crates/victorymsc-unix/src/archive.rs
+@@ -28,20 +28,42 @@
+ //! takes ~0.1 ms then (adding one Metal has not compiled compiles it again,
+ //! ~0.9 s). Pipelines found in an archive are not added again.
+ 
++use std::collections::HashMap;
+ use std::ffi::{CStr, CString, c_char, c_void};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::{Mutex, OnceLock};
+-use std::time::{Duration, Instant, SystemTime};
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ 
+ use crate::objc::{Id, objc_autoreleasePoolPop, objc_autoreleasePoolPush, objc_getClass};
+ 
++unsafe extern "C" {
++    /// Returns unused large-block allocations from libmalloc magazines back to
++    /// macOS (`MADV_FREE`/`munmap`) after releasing `MTLBinaryArchive` objects.
++    fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
++}
++
+ /// What a shard folder holds; a new one starts a new folder.
+ const FORMAT: u32 = 1;
+ /// `MTLPipelineOptionFailOnBinaryArchiveMiss`.
+ pub const FAIL_ON_MISS: u64 = 1 << 2;
+-/// Shards kept at most (the newest), whatever their size.
++/// Cold shards kept at most (the newest), whatever their size.
+ const MAX_SHARDS: usize = 512;
++/// Hot shards kept at most (separate budget so hot promotion never evicts cold shards).
++const MAX_HOT_SHARDS: usize = 64;
++const HOT_BUDGET_BYTES: u64 = 2048 << 20;
++/// Cold misses in one active burst before normal bounded mode escalates to
++/// session-scoped cold caching (until next idle eviction) to prevent thrashing
++/// when entering a brand-new area or recovering from a missing hot shard.
++const BURST_ESCALATE_HITS: u64 = 16;
++/// Cold shards opened per batch when scanning unopened cold shards.
++const DEFAULT_COLD_BATCH: usize = 4;
++/// Maximum cold shards kept open in the bounded LRU cache on Run 2+ (after hot tier exists).
++const DEFAULT_MAX_OPEN_COLD: usize = 4;
++/// Default idle seconds after the last lookup before evicting opened `MTLBinaryArchive`s.
++const DEFAULT_IDLE_EVICT_SECS: u64 = 10;
++/// Persistent verified-digest metadata file inside each driver-versioned folder.
++const VERIFIED_FILE: &str = "verified-shards-v1.txt";
+ /// Flush an open in-memory `MTLBinaryArchive` once it accumulates this many
+ /// pipelines so huge cold compiles never hoard gigabytes of RAM or lose tens
+ /// of thousands of pipelines if a single write fails.
+@@ -122,6 +144,7 @@ static ADDED: AtomicU64 = AtomicU64::new(0);
+ static ADD_FAILURES: AtomicU64 = AtomicU64::new(0);
+ static HIT_US: AtomicU64 = AtomicU64::new(0);
+ static MISS_US: AtomicU64 = AtomicU64::new(0);
++static PROMOTED: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Which kind of descriptor a pipeline was made from, for adding it.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -131,19 +154,78 @@ pub enum Kind {
+     Mesh,
+ }
+ 
++/// RAII owner of a retained `id<MTLBinaryArchive>`.
++struct OpenedArchive {
++    handle: Id,
++}
++
++// SAFETY: `MTLBinaryArchive` objects opened for read-only lookup are immutable
++// and thread-safe for concurrent pipeline lookups across threads.
++unsafe impl Send for OpenedArchive {}
++unsafe impl Sync for OpenedArchive {}
++
++impl Drop for OpenedArchive {
++    fn drop(&mut self) {
++        if !self.handle.is_null() {
++            // SAFETY: owned (+1) Objective-C reference.
++            unsafe { send!(self.handle, c"release"; -> ()) };
++        }
++    }
++}
++
++#[derive(Clone)]
++struct ShardEntry {
++    name: String,
++    #[allow(dead_code)]
++    len: u64,
++    dead: bool,
++}
++
++/// Verified file identity `(len, mtime_secs, mtime_nanos)`.
++type FileStamp = (u64, u64, u32);
++
++struct LookupState {
++    hot: Vec<(ShardEntry, Option<Arc<OpenedArchive>>)>,
++    cold: Vec<ShardEntry>,
++    /// Currently open cold shards `(cold_index, archive)`, MRU at the front.
++    open_cold: Vec<(usize, Arc<OpenedArchive>)>,
++    /// Next cold index to inspect during first-run bootstrap (when no hot shards exist yet).
++    cold_cursor: usize,
++    /// True during the first run before any `h*.mtlar` hot shard exists; keeps
++    /// cold shards open during the single startup burst so all active pipelines
++    /// promote into `h*.mtlar` without thrashing, then drops them all on idle.
++    bootstrap: bool,
++    verified: HashMap<String, FileStamp>,
++    verified_dirty: bool,
++    active_lookups: usize,
++    last_lookup: Option<Instant>,
++    cold_opens: u64,
++    burst_cold_hits: u64,
++    evictions: u64,
++}
++
+ /// The archive of this process.
+ pub struct Archive {
+     folder: PathBuf,
+-    /// `NSArray<id<MTLBinaryArchive>>` of the shards opened, retained; null
+-    /// with none.
+-    lookup: Id,
+     shards: u64,
+     removed: u64,
+     device: u64,
++    idle_evict_secs: u64,
++    max_open_cold: usize,
++    cold_batch: usize,
++    /// Maximum cold shards scanned on a hot-tier miss after hot shards exist
++    /// (default 0: compile rare new pipelines directly in Metal in ~100 ms and
++    /// save them to a hot shard instead of scanning 3.8 GB of cold shards for
++    /// 7.5 s per miss). Bootstrap (empty hot tier) always scans all cold shards.
++    cold_scan_limit: usize,
++    lookup: Mutex<LookupState>,
++    /// Serializes lazy shard I/O so concurrent worker threads do not open the
++    /// exact same shard simultaneously.
++    open_lock: Mutex<()>,
+     run: Mutex<Run>,
+ }
+ 
+-/// This run's additions not written yet.
++/// This run's additions not written yet (written as hot shards `h*.mtlar`).
+ struct Run {
+     /// `id<MTLBinaryArchive>`, made at the first addition (null before).
+     archive: Id,
+@@ -154,8 +236,8 @@ struct Run {
+     written: u64,
+ }
+ 
+-// SAFETY: Metal objects may be used from any thread; the archive this run
+-// adds to is behind the mutex, and those looked up in are never changed.
++// SAFETY: Metal objects may be used from any thread; mutable state is behind
++// mutexes and opened lookup archives are immutable and reference-counted.
+ unsafe impl Send for Archive {}
+ // SAFETY: as above.
+ unsafe impl Sync for Archive {}
+@@ -369,21 +451,107 @@ pub fn digest_file(path: &Path) -> std::io::Result<u64> {
+     Ok(d.finish())
+ }
+ 
+-/// A shard's file name: `s<secs>-<pid>-<n>-<digest>.mtlar`; its digest.
++/// A shard's file name: `[sh]<secs>-<pid>-<n>-<digest>.mtlar`; its digest.
+ fn shard_digest(name: &str) -> Option<u64> {
+-    let stem = name.strip_prefix('s')?.strip_suffix(".mtlar")?;
++    let rest = name
++        .strip_prefix('s')
++        .or_else(|| name.strip_prefix('h'))?;
++    let stem = rest.strip_suffix(".mtlar")?;
+     let digest = stem.rsplit('-').next()?;
+     (digest.len() == 16).then(|| u64::from_str_radix(digest, 16).ok())?
+ }
+ 
++fn is_hot_shard_name(name: &str) -> bool {
++    name.starts_with('h') && shard_digest(name).is_some()
++}
++
++fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
++    let meta = std::fs::metadata(path)?;
++    let mtime = meta
++        .modified()
++        .ok()
++        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
++        .unwrap_or(Duration::ZERO);
++    Ok((meta.len(), mtime.as_secs(), mtime.subsec_nanos()))
++}
++
++fn load_verified(folder: &Path) -> HashMap<String, FileStamp> {
++    let mut map = HashMap::new();
++    let Ok(text) = std::fs::read_to_string(folder.join(VERIFIED_FILE)) else {
++        return map;
++    };
++    for line in text.lines() {
++        let mut parts = line.split('\t');
++        let (Some(name), Some(len), Some(secs), Some(nanos)) =
++            (parts.next(), parts.next(), parts.next(), parts.next())
++        else {
++            continue;
++        };
++        if let (Ok(len), Ok(secs), Ok(nanos)) =
++            (len.parse::<u64>(), secs.parse::<u64>(), nanos.parse::<u32>())
++        {
++            map.insert(name.to_owned(), (len, secs, nanos));
++        }
++    }
++    map
++}
++
++fn save_verified(folder: &Path, map: &HashMap<String, FileStamp>) {
++    if folder.as_os_str().is_empty() {
++        return;
++    }
++    let mut out = String::with_capacity(map.len() * 80);
++    for (name, &(len, secs, nanos)) in map {
++        use std::fmt::Write;
++        let _ = writeln!(out, "{name}\t{len}\t{secs}\t{nanos}");
++    }
++    let tmp = folder.join(format!("{VERIFIED_FILE}.tmp{}", std::process::id()));
++    if std::fs::write(&tmp, out).is_ok() {
++        let _ = std::fs::rename(&tmp, folder.join(VERIFIED_FILE));
++    }
++}
++
++fn env_u64(name: &str, default: u64) -> u64 {
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .unwrap_or(default)
++}
++
++fn idle_evict_secs() -> u64 {
++    env_u64("VICTORY_D3D12_ARCHIVE_IDLE_S", DEFAULT_IDLE_EVICT_SECS)
++}
++
++fn max_open_cold() -> usize {
++    (env_u64("VICTORY_D3D12_ARCHIVE_MAX_COLD", DEFAULT_MAX_OPEN_COLD as u64) as usize).clamp(1, 64)
++}
++
++fn cold_batch_size() -> usize {
++    (env_u64("VICTORY_D3D12_ARCHIVE_COLD_BATCH", DEFAULT_COLD_BATCH as u64) as usize).clamp(1, 16)
++}
++
++fn cold_scan_limit() -> usize {
++    match std::env::var("VICTORY_D3D12_ARCHIVE_COLD_SCAN")
++        .ok()
++        .as_deref()
++        .map(str::trim)
++    {
++        Some("all" | "ALL" | "full") => MAX_SHARDS,
++        Some(v) => v.parse::<usize>().unwrap_or(0).min(MAX_SHARDS),
++        None => 0,
++    }
++}
++
+ fn write_error(error: &mut [u8], why: &str) {
+     let n = why.len().min(error.len() - 1);
+     error[..n].copy_from_slice(&why.as_bytes()[..n]);
+     error[n] = 0;
+ }
+ 
+-/// Opens the archive in `dir` for `device`: every shard that passes its
+-/// checks, newest first, within `budget` bytes; the rest are removed.
++/// Scans the archive folder without eagerly hashing or opening `.mtlar` shards
++/// in Metal (preventing multi-gigabyte `Malloc Large` retention at boot).
++/// Shards are verified against their filename digest (cached in
++/// `verified-shards-v1.txt`) and opened lazily on demand.
+ ///
+ /// # Safety
+ /// `device` is a live `id<MTLDevice>`.
+@@ -396,9 +564,14 @@ unsafe fn open(device: u64, dir: &Path, budget: u64) -> Result<Archive, String>
+     } else {
+         dir.join(format!("{name}-{}-fastir{fast}-v{FORMAT}", os_build()))
+     };
++    open_in_folder(device, folder, budget)
++}
++
++fn open_in_folder(device: u64, folder: PathBuf, budget: u64) -> Result<Archive, String> {
+     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+-    let mut shards: Vec<(String, u64)> = Vec::new();
+-    let mut removed = 0;
++    let mut hot_raw: Vec<(String, u64)> = Vec::new();
++    let mut cold_raw: Vec<(String, u64)> = Vec::new();
++    let mut removed = 0u64;
+     for entry in std::fs::read_dir(&folder)
+         .map_err(|e| format!("{}: {e}", folder.display()))?
+         .flatten()
+@@ -406,7 +579,15 @@ unsafe fn open(device: u64, dir: &Path, budget: u64) -> Result<Archive, String>
+         let name = entry.file_name().to_string_lossy().into_owned();
+         let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+         if name.ends_with(".mtlar") {
+-            shards.push((name, len));
++            if shard_digest(&name).is_none() {
++                eprintln!("victorymsc: pipeline archive shard {name} has no digest in its name; removed");
++                let _ = std::fs::remove_file(entry.path());
++                removed += 1;
++            } else if is_hot_shard_name(&name) {
++                hot_raw.push((name, len));
++            } else {
++                cold_raw.push((name, len));
++            }
+         } else if name.contains(".part") {
+             // Another run's unfinished write: gone once it is an hour old.
+             let old = entry
+@@ -421,101 +602,519 @@ unsafe fn open(device: u64, dir: &Path, budget: u64) -> Result<Archive, String>
+         }
+     }
+     // Newest first: the names start with the time they were written.
+-    shards.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+-    let mut kept: Vec<Id> = Vec::new();
+-    let mut total = 0u64;
+-    // SAFETY: Objective-C messages with their methods' signatures; the
+-    // archives made here are retained into `kept` or released.
+-    unsafe {
+-        let pool = objc_autoreleasePoolPush();
+-        for (name, len) in shards {
+-            let path = folder.join(&name);
+-            let gone = |why: &str| {
+-                eprintln!("victorymsc: pipeline archive shard {name} {why}; removed");
+-                let _ = std::fs::remove_file(&path);
+-            };
+-            if kept.len() >= MAX_SHARDS || total + len > budget {
+-                gone("is over the archive's budget");
+-                removed += 1;
+-                continue;
++    hot_raw.sort_unstable_by(|a, b| b.0.cmp(&a.0));
++    cold_raw.sort_unstable_by(|a, b| b.0.cmp(&a.0));
++
++    let hot_budget = HOT_BUDGET_BYTES.min(budget);
++    let mut hot_kept: Vec<(ShardEntry, Option<Arc<OpenedArchive>>)> = Vec::new();
++    let mut hot_total = 0u64;
++    for (name, len) in hot_raw {
++        if hot_kept.len() >= MAX_HOT_SHARDS || hot_total + len > hot_budget {
++            eprintln!("victorymsc: pipeline archive hot shard {name} is over the hot budget; removed");
++            let _ = std::fs::remove_file(folder.join(&name));
++            removed += 1;
++            continue;
++        }
++        hot_total += len;
++        hot_kept.push((ShardEntry { name, len, dead: false }, None));
++    }
++
++    let mut cold_kept: Vec<ShardEntry> = Vec::new();
++    let mut cold_total = 0u64;
++    for (name, len) in cold_raw {
++        if cold_kept.len() >= MAX_SHARDS || cold_total + len > budget {
++            eprintln!("victorymsc: pipeline archive shard {name} is over the archive's budget; removed");
++            let _ = std::fs::remove_file(folder.join(&name));
++            removed += 1;
++            continue;
++        }
++        cold_total += len;
++        cold_kept.push(ShardEntry { name, len, dead: false });
++    }
++
++    let verified = load_verified(&folder);
++    let shards = (hot_kept.len() + cold_kept.len()) as u64;
++    let bootstrap = hot_kept.is_empty() && !cold_kept.is_empty();
++    let idle_secs = idle_evict_secs();
++    let max_cold = max_open_cold();
++    let batch = cold_batch_size();
++    let cold_scan = cold_scan_limit();
++    eprintln!(
++        "victorymsc: pipeline archive lazy mode: {} hot ({:.1} MB), {} cold ({:.1} MB), bootstrap={}, idle_evict={}s, max_cold={}, cold_scan={}",
++        hot_kept.len(),
++        hot_total as f64 / 1e6,
++        cold_kept.len(),
++        cold_total as f64 / 1e6,
++        bootstrap,
++        idle_secs,
++        max_cold,
++        cold_scan
++    );
++    Ok(Archive {
++        folder,
++        shards,
++        removed,
++        device,
++        idle_evict_secs: idle_secs,
++        max_open_cold: max_cold,
++        cold_batch: batch,
++        cold_scan_limit: cold_scan,
++        lookup: Mutex::new(LookupState {
++            hot: hot_kept,
++            cold: cold_kept,
++            open_cold: Vec::new(),
++            cold_cursor: 0,
++            bootstrap,
++            verified,
++            verified_dirty: false,
++            active_lookups: 0,
++            last_lookup: None,
++            cold_opens: 0,
++            burst_cold_hits: 0,
++            evictions: 0,
++        }),
++        open_lock: Mutex::new(()),
++        run: Mutex::new(Run {
++            archive: std::ptr::null_mut(),
++            added: 0,
++            first: None,
++            last: None,
++            written: 0,
++        }),
++    })
++}
++
++/// Verifies (using the cached `(len, mtime)` stamp when unchanged) and opens
++/// a single `.mtlar` shard file on `device`. Returns `(archive, newly_verified_stamp)`.
++/// Corrupt or Metal-refused shards are removed from disk.
++///
++/// # Safety
++/// `device` is a live `id<MTLDevice>`.
++unsafe fn open_shard_file(
++    device: u64,
++    folder: &Path,
++    name: &str,
++    cached_stamp: Option<FileStamp>,
++) -> Option<(Arc<OpenedArchive>, Option<FileStamp>)> {
++    let path = folder.join(name);
++    let gone = |why: &str| {
++        eprintln!("victorymsc: pipeline archive shard {name} {why}; removed");
++        let _ = std::fs::remove_file(&path);
++    };
++    let Some(want) = shard_digest(name) else {
++        gone("has no digest in its name");
++        return None;
++    };
++    let stamp = match file_stamp(&path) {
++        Ok(s) => s,
++        Err(e) => {
++            gone(&format!("was not stat'd ({e})"));
++            return None;
++        }
++    };
++    let mut newly_verified = None;
++    if cached_stamp != Some(stamp) {
++        match digest_file(&path) {
++            Ok(d) if d == want => {
++                newly_verified = Some(stamp);
+             }
+-            let Some(want) = shard_digest(&name) else {
+-                gone("has no digest in its name");
+-                removed += 1;
+-                continue;
+-            };
+-            match digest_file(&path) {
+-                Ok(d) if d == want => {}
+-                Ok(_) => {
+-                    gone("does not match its digest (changed or damaged)");
+-                    removed += 1;
+-                    continue;
+-                }
+-                Err(e) => {
+-                    gone(&format!("was not read ({e})"));
+-                    removed += 1;
+-                    continue;
+-                }
++            Ok(_) => {
++                gone("does not match its digest (changed or damaged)");
++                return None;
+             }
+-            let class = objc_getClass(c"MTLBinaryArchiveDescriptor".as_ptr());
+-            let desc = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
+-            send!(desc, c"setUrl:", file_url(&path) => Id; -> ());
+-            let mut error: Id = std::ptr::null_mut();
+-            let archive = send!(
+-                device as Id,
+-                c"newBinaryArchiveWithDescriptor:error:",
+-                desc => Id,
+-                &raw mut error => *mut Id;
+-                -> Id
+-            );
+-            send!(desc, c"release"; -> ());
+-            if archive.is_null() {
+-                gone(&format!("was refused by Metal ({})", describe(error)));
+-                removed += 1;
+-                continue;
++            Err(e) => {
++                gone(&format!("was not read ({e})"));
++                return None;
+             }
+-            total += len;
+-            kept.push(archive);
+         }
+-        let lookup = if kept.is_empty() {
+-            std::ptr::null_mut()
++    }
++    // SAFETY: Objective-C messages with their methods' signatures.
++    unsafe {
++        let pool = objc_autoreleasePoolPush();
++        let class = objc_getClass(c"MTLBinaryArchiveDescriptor".as_ptr());
++        let desc = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
++        send!(desc, c"setUrl:", file_url(&path) => Id; -> ());
++        let mut error: Id = std::ptr::null_mut();
++        let archive = send!(
++            device as Id,
++            c"newBinaryArchiveWithDescriptor:error:",
++            desc => Id,
++            &raw mut error => *mut Id;
++            -> Id
++        );
++        send!(desc, c"release"; -> ());
++        let out = if archive.is_null() {
++            gone(&format!("was refused by Metal ({})", describe(error)));
++            None
+         } else {
+-            let array = send!(
+-                objc_getClass(c"NSArray".as_ptr()),
+-                c"arrayWithObjects:count:",
+-                kept.as_ptr() => *const Id,
+-                kept.len() as u64 => u64;
+-                -> Id
+-            );
+-            let array = send!(array, c"retain"; -> Id);
+-            // The array holds them now.
+-            for &a in &kept {
+-                send!(a, c"release"; -> ());
+-            }
+-            array
++            Some((Arc::new(OpenedArchive { handle: archive }), newly_verified))
+         };
+         objc_autoreleasePoolPop(pool);
+-        Ok(Archive {
+-            folder,
+-            lookup,
+-            shards: kept.len() as u64,
+-            removed,
+-            device,
+-            run: Mutex::new(Run {
+-                archive: std::ptr::null_mut(),
+-                added: 0,
+-                first: None,
+-                last: None,
+-                written: 0,
+-            }),
+-        })
++        out
++    }
++}
++
++/// Builds an autoreleased `NSArray` containing `archives`' Metal handles.
++///
++/// # Safety
++/// An autorelease pool is in place and all handles are live.
++unsafe fn ns_array_of(archives: &[Arc<OpenedArchive>]) -> Id {
++    let handles: Vec<Id> = archives.iter().map(|a| a.handle).collect();
++    // SAFETY: NSArray class method with its signature.
++    unsafe {
++        send!(
++            objc_getClass(c"NSArray".as_ptr()),
++            c"arrayWithObjects:count:",
++            handles.as_ptr() => *const Id,
++            handles.len() as u64 => u64;
++            -> Id
++        )
++    }
++}
++
++struct ActiveLookupGuard<'a>(&'a Archive);
++
++impl<'a> ActiveLookupGuard<'a> {
++    fn enter(archive: &'a Archive) -> Self {
++        let mut st = archive.lookup.lock().unwrap_or_else(|e| e.into_inner());
++        st.active_lookups += 1;
++        st.last_lookup = Some(Instant::now());
++        Self(archive)
++    }
++}
++
++impl Drop for ActiveLookupGuard<'_> {
++    fn drop(&mut self) {
++        let mut st = self.0.lookup.lock().unwrap_or_else(|e| e.into_inner());
++        st.active_lookups = st.active_lookups.saturating_sub(1);
++        st.last_lookup = Some(Instant::now());
+     }
+ }
+ 
+ impl Archive {
+-    /// The archives to look up in (`NSArray`), if any.
+-    pub fn lookup(&self) -> Option<Id> {
+-        (!self.lookup.is_null()).then_some(self.lookup)
++    /// Ensures all live hot shards are opened and returns an owned snapshot.
++    ///
++    /// # Safety
++    /// `self.device` is a live `id<MTLDevice>`.
++    unsafe fn snapshot_hot(&self) -> Vec<Arc<OpenedArchive>> {
++        let need_open = {
++            let st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++            st.hot.iter().any(|(e, a)| !e.dead && a.is_none())
++        };
++        if need_open {
++            let _io = self.open_lock.lock().unwrap_or_else(|e| e.into_inner());
++            let to_open: Vec<(usize, String, Option<FileStamp>)> = {
++                let st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++                st.hot
++                    .iter()
++                    .enumerate()
++                    .filter_map(|(i, (e, a))| {
++                        (!e.dead && a.is_none())
++                            .then(|| (i, e.name.clone(), st.verified.get(&e.name).copied()))
++                    })
++                    .collect()
++            };
++            let mut opened = Vec::with_capacity(to_open.len());
++            for (idx, name, stamp) in to_open {
++                // SAFETY: `self.device` is live.
++                let res = unsafe { open_shard_file(self.device, &self.folder, &name, stamp) };
++                opened.push((idx, name, res));
++            }
++            let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++            for (idx, name, res) in opened {
++                if let Some((entry, slot)) = st.hot.get_mut(idx)
++                    && entry.name == name
++                {
++                    match res {
++                        Some((arc, new_stamp)) => {
++                            *slot = Some(arc);
++                            if let Some(s) = new_stamp {
++                                st.verified.insert(name, s);
++                                st.verified_dirty = true;
++                            }
++                        }
++                        None => {
++                            entry.dead = true;
++                        }
++                    }
++                }
++            }
++        }
++        let st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++        st.hot
++            .iter()
++            .filter_map(|(e, a)| (!e.dead).then(|| a.as_ref().cloned()).flatten())
++            .collect()
++    }
++
++    /// Tries to create a pipeline from archived shards (hot tier first, then
++    /// cold shards lazily). On a cold hit, promotes the pipeline into this
++    /// run's hot archive while `desc` still carries the hitting binary archives
++    /// (~0.07 ms on Apple Silicon) before clearing `binaryArchives`.
++    ///
++    /// # Safety
++    /// `desc` is a live Metal pipeline descriptor matching `kind`, and an
++    /// autorelease pool is active on the calling thread.
++    pub unsafe fn lookup_pso<F>(&self, desc: Id, kind: Kind, mut make: F) -> Id
++    where
++        F: FnMut(&mut Id) -> Id,
++    {
++        // SAFETY: Objective-C respondsToSelector check on live descriptor.
++        if !unsafe { responds(desc, c"setBinaryArchives:") } {
++            return std::ptr::null_mut();
++        }
++        let _guard = ActiveLookupGuard::enter(self);
++        let try_batch = |batch: &[Arc<OpenedArchive>], promote_on_hit: bool, make: &mut F| -> Id {
++            if batch.is_empty() {
++                return std::ptr::null_mut();
++            }
++            // SAFETY: autorelease pool active; handles are kept alive by `batch`.
++            unsafe {
++                let pool = objc_autoreleasePoolPush();
++                let array = ns_array_of(batch);
++                send!(desc, c"setBinaryArchives:", array => Id; -> ());
++                let mut error: Id = std::ptr::null_mut();
++                let found = make(&mut error);
++                if !found.is_null() && promote_on_hit {
++                    self.promote(desc, kind);
++                }
++                send!(desc, c"setBinaryArchives:", std::ptr::null_mut::<c_void>() => Id; -> ());
++                objc_autoreleasePoolPop(pool);
++                found
++            }
++        };
++
++        // 1. Hot tier (typically 1-3 compact shards, ~150-250 MB total).
++        // SAFETY: `self.device` is live.
++        let hot_snap = unsafe { self.snapshot_hot() };
++        let found = try_batch(&hot_snap, false, &mut make);
++        if !found.is_null() {
++            self.hit();
++            return found;
++        }
++        drop(hot_snap);
++
++        // 2. Currently open cold shards (MRU cache or bootstrap set).
++        let (cold_snap, is_bootstrap, total_cold, checked_indices) = {
++            let st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++            let snap: Vec<Arc<OpenedArchive>> =
++                st.open_cold.iter().map(|(_, a)| Arc::clone(a)).collect();
++            let idxs: Vec<usize> = st.open_cold.iter().map(|(i, _)| *i).collect();
++            (snap, st.bootstrap, st.cold.len(), idxs)
++        };
++        if !cold_snap.is_empty() {
++            let found = try_batch(&cold_snap, true, &mut make);
++            if !found.is_null() {
++                self.hit();
++                return found;
++            }
++        }
++        drop(cold_snap);
++
++        if total_cold == 0 {
++            return std::ptr::null_mut();
++        }
++
++        // 3. Lazily scan unopened cold shards.
++        if is_bootstrap {
++            // First-run bootstrap: open cold shards lazily in batches once and
++            // keep them open until warmup settles, so all ~4,500 active
++            // pipelines promote into `h*.mtlar` with zero thrashing; idle
++            // eviction then releases all cold shards + frees malloc pages.
++            let mut seen_len = checked_indices.len();
++            loop {
++                // First test any cold shards another worker opened while we ran step 2.
++                let newly_opened: Vec<Arc<OpenedArchive>> = {
++                    let st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++                    if st.open_cold.len() > seen_len {
++                        let slice: Vec<_> = st.open_cold[seen_len..]
++                            .iter()
++                            .map(|(_, a)| Arc::clone(a))
++                            .collect();
++                        seen_len = st.open_cold.len();
++                        slice
++                    } else {
++                        Vec::new()
++                    }
++                };
++                if !newly_opened.is_empty() {
++                    let found = try_batch(&newly_opened, true, &mut make);
++                    if !found.is_null() {
++                        self.hit();
++                        return found;
++                    }
++                    continue;
++                }
++
++                // Open the next batch of unopened cold shards under `open_lock`.
++                let batch_arcs: Vec<Arc<OpenedArchive>> = {
++                    let _io = self.open_lock.lock().unwrap_or_else(|e| e.into_inner());
++                    let work: Vec<(usize, String, Option<FileStamp>)> = {
++                        let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++                        // Re-check if another thread advanced `open_cold` while waiting on `open_lock`.
++                        if st.open_cold.len() > seen_len {
++                            let slice: Vec<_> = st.open_cold[seen_len..]
++                                .iter()
++                                .map(|(_, a)| Arc::clone(a))
++                                .collect();
++                            seen_len = st.open_cold.len();
++                            drop(st);
++                            if !slice.is_empty() {
++                                let found = try_batch(&slice, true, &mut make);
++                                if !found.is_null() {
++                                    self.hit();
++                                    return found;
++                                }
++                            }
++                            continue;
++                        }
++                        let mut list = Vec::with_capacity(self.cold_batch);
++                        while st.cold_cursor < st.cold.len() && list.len() < self.cold_batch {
++                            let idx = st.cold_cursor;
++                            st.cold_cursor += 1;
++                            if !st.cold[idx].dead && !st.open_cold.iter().any(|(i, _)| *i == idx) {
++                                let name = st.cold[idx].name.clone();
++                                let stamp = st.verified.get(&name).copied();
++                                list.push((idx, name, stamp));
++                            }
++                        }
++                        list
++                    };
++                    if work.is_empty() {
++                        break;
++                    }
++                    let mut opened = Vec::with_capacity(work.len());
++                    for (idx, name, stamp) in work {
++                        // SAFETY: `self.device` is live.
++                        let res = unsafe { open_shard_file(self.device, &self.folder, &name, stamp) };
++                        opened.push((idx, name, res));
++                    }
++                    let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++                    let mut added_arcs = Vec::with_capacity(opened.len());
++                    for (idx, name, res) in opened {
++                        match res {
++                            Some((arc, new_stamp)) => {
++                                st.cold_opens += 1;
++                                if let Some(s) = new_stamp {
++                                    st.verified.insert(name, s);
++                                    st.verified_dirty = true;
++                                }
++                                st.open_cold.push((idx, Arc::clone(&arc)));
++                                added_arcs.push(arc);
++                            }
++                            None => {
++                                if let Some(e) = st.cold.get_mut(idx) {
++                                    e.dead = true;
++                                }
++                            }
++                        }
++                    }
++                    seen_len = st.open_cold.len();
++                    added_arcs
++                };
++                if !batch_arcs.is_empty() {
++                    let found = try_batch(&batch_arcs, true, &mut make);
++                    if !found.is_null() {
++                        self.hit();
++                        return found;
++                    }
++                }
++            }
++            return std::ptr::null_mut();
++        }
++
++        // Normal bounded mode (hot shards already exist): by default (`cold_scan_limit == 0`),
++        // skip scanning unopened cold shards on a rare miss so Metal compiles the single
++        // missing pipeline directly (~50-250 ms) and persists it into this run's hot shard
++        // instead of reading gigabytes of cold `.mtlar` shards (~7.5 s per miss).
++        if self.cold_scan_limit == 0 {
++            return std::ptr::null_mut();
++        }
++        let _io = self.open_lock.lock().unwrap_or_else(|e| e.into_inner());
++        let remaining: Vec<(usize, String, Option<FileStamp>)> = {
++            let st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++            st.cold
++                .iter()
++                .enumerate()
++                .filter(|(i, e)| !e.dead && !checked_indices.contains(i))
++                .take(self.cold_scan_limit)
++                .map(|(i, e)| (i, e.name.clone(), st.verified.get(&e.name).copied()))
++                .collect()
++        };
++        let mut released_any = false;
++        for chunk in remaining.chunks(self.cold_batch) {
++            let mut batch_items: Vec<(usize, Arc<OpenedArchive>)> = Vec::with_capacity(chunk.len());
++            for (idx, name, stamp) in chunk {
++                // SAFETY: `self.device` is live.
++                let res = unsafe { open_shard_file(self.device, &self.folder, name, *stamp) };
++                let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++                match res {
++                    Some((arc, new_stamp)) => {
++                        st.cold_opens += 1;
++                        if let Some(s) = new_stamp {
++                            st.verified.insert(name.clone(), s);
++                            st.verified_dirty = true;
++                        }
++                        batch_items.push((*idx, arc));
++                    }
++                    None => {
++                        if let Some(e) = st.cold.get_mut(*idx) {
++                            e.dead = true;
++                        }
++                    }
++                }
++            }
++            if batch_items.is_empty() {
++                continue;
++            }
++            let arcs: Vec<Arc<OpenedArchive>> = batch_items.iter().map(|(_, a)| Arc::clone(a)).collect();
++            let found = try_batch(&arcs, true, &mut make);
++            if !found.is_null() {
++                // Keep at most `max_open_cold` cold shards cached (evicting oldest).
++                // If a burst of cold hits exceeds `BURST_ESCALATE_HITS`, escalate
++                // to bootstrap caching until the next idle eviction so we never thrash.
++                let evicted: Vec<Arc<OpenedArchive>> = {
++                    let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++                    st.burst_cold_hits += 1;
++                    if st.burst_cold_hits >= BURST_ESCALATE_HITS {
++                        st.bootstrap = true;
++                        st.cold_cursor = 0;
++                    }
++                    for (idx, arc) in batch_items {
++                        if let Some(pos) = st.open_cold.iter().position(|(i, _)| *i == idx) {
++                            st.open_cold.remove(pos);
++                        }
++                        st.open_cold.insert(0, (idx, arc));
++                    }
++                    let mut drop_list = Vec::new();
++                    if !st.bootstrap {
++                        while st.open_cold.len() > self.max_open_cold {
++                            if let Some((_, old)) = st.open_cold.pop() {
++                                drop_list.push(old);
++                            }
++                        }
++                    }
++                    drop_list
++                };
++                let had_evicted = !evicted.is_empty();
++                drop(arcs);
++                drop(evicted);
++                if released_any || had_evicted {
++                    // SAFETY: returns freed libmalloc large blocks to macOS.
++                    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
++                }
++                self.hit();
++                return found;
++            }
++            drop(arcs);
++            drop(batch_items);
++            released_any = true;
++        }
++        if released_any {
++            // SAFETY: returns freed libmalloc large blocks to macOS.
++            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
++        }
++        std::ptr::null_mut()
+     }
+ 
+     /// Notes a pipeline found in the archive.
+@@ -523,13 +1122,28 @@ impl Archive {
+         HITS.fetch_add(1, Ordering::Relaxed);
+     }
+ 
+-    /// Adds the pipeline `desc` describes (a `kind` descriptor), which Metal
+-    /// has just compiled, to this run's archive.
++    /// Adds a freshly-compiled pipeline `desc` (a `kind` descriptor) to this
++    /// run's hot archive.
+     ///
+     /// # Safety
+     /// `desc` is a live descriptor of that kind whose pipeline was made.
+     pub unsafe fn add(&self, desc: Id, kind: Kind) {
+         MISSES.fetch_add(1, Ordering::Relaxed);
++        // SAFETY: by the caller.
++        unsafe { self.add_to_run(desc, kind, false) };
++    }
++
++    /// Promotes a cold-archive hit `desc` into this run's hot archive while
++    /// `desc.binaryArchives` still holds the hitting shard (~0.07 ms).
++    ///
++    /// # Safety
++    /// `desc` is a live descriptor whose pipeline just hit in a cold shard.
++    unsafe fn promote(&self, desc: Id, kind: Kind) {
++        // SAFETY: by the caller.
++        unsafe { self.add_to_run(desc, kind, true) };
++    }
++
++    unsafe fn add_to_run(&self, desc: Id, kind: Kind, is_promotion: bool) {
+         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+         // SAFETY: Objective-C messages with their methods' signatures, on
+         // this run's archive (only touched under the lock) and the caller's
+@@ -586,12 +1200,91 @@ impl Archive {
+             }
+         }
+         ADDED.fetch_add(1, Ordering::Relaxed);
++        if is_promotion {
++            PROMOTED.fetch_add(1, Ordering::Relaxed);
++        }
+         run.added += 1;
+         let now = Instant::now();
+         run.first.get_or_insert(now);
+         run.last = Some(now);
+     }
+ 
++    /// Flushes `verified-shards-v1.txt` when dirty and releases opened
++    /// `MTLBinaryArchive`s back to macOS after `idle_evict_secs` of lookup
++    /// inactivity (calling `malloc_zone_pressure_relief` to return dirty large
++    /// pages to the OS).
++    pub(crate) fn maintain(&self, force_evict: bool) -> usize {
++        let verified_snapshot = {
++            let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++            if st.verified_dirty {
++                st.verified_dirty = false;
++                Some(st.verified.clone())
++            } else {
++                None
++            }
++        };
++        if let Some(map) = verified_snapshot {
++            save_verified(&self.folder, &map);
++        }
++
++        if !force_evict && self.idle_evict_secs == 0 {
++            return 0;
++        }
++        // Wait until pending hot promotions have been serialized to disk before
++        // evicting bootstrap cold shards.
++        if !force_evict && self.pending() > 0 {
++            return 0;
++        }
++        let (dropped_hot, dropped_cold, hot_files_count) = {
++            let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++            if st.active_lookups > 0 {
++                return 0;
++            }
++            let has_open_hot = st.hot.iter().any(|(_, a)| a.is_some());
++            let has_open_cold = !st.open_cold.is_empty();
++            if !has_open_hot && !has_open_cold {
++                return 0;
++            }
++            if !force_evict
++                && !st
++                    .last_lookup
++                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(self.idle_evict_secs))
++            {
++                return 0;
++            }
++            let mut hot_out = Vec::new();
++            for (_, slot) in &mut st.hot {
++                if let Some(arc) = slot.take() {
++                    hot_out.push(arc);
++                }
++            }
++            let cold_out: Vec<Arc<OpenedArchive>> =
++                st.open_cold.drain(..).map(|(_, a)| a).collect();
++            st.cold_cursor = 0;
++            st.burst_cold_hits = 0;
++            let live_hot = st.hot.iter().filter(|(e, _)| !e.dead).count();
++            if live_hot > 0 {
++                st.bootstrap = false;
++            }
++            st.evictions += 1;
++            (hot_out, cold_out, live_hot)
++        };
++        let n_hot = dropped_hot.len();
++        let n_cold = dropped_cold.len();
++        let total = n_hot + n_cold;
++        drop(dropped_hot);
++        drop(dropped_cold);
++        if total > 0 {
++            // SAFETY: returns freed libmalloc large-block magazines to macOS.
++            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
++            eprintln!(
++                "victorymsc: pipeline archive idle-evicted {total} shards ({n_hot} hot, {n_cold} cold); hot_tier={hot_files_count} promoted={}",
++                PROMOTED.load(Ordering::Relaxed)
++            );
++        }
++        total
++    }
++
+     /// Writes this run's additions as a new shard if `quiet` passed since
+     /// the last one or `max_age` since the first (both zero: now). The
+     /// pipelines and bytes written, and how long it took.
+@@ -628,7 +1321,7 @@ impl Archive {
+         let pid = std::process::id();
+         let part = self
+             .folder
+-            .join(format!("s{secs:011}-{pid:07}-{n:05}.part"));
++            .join(format!("h{secs:011}-{pid:07}-{n:05}.part"));
+         // Pause concurrent live compilations while serializing the archive so
+         // an `AGXCompilerCore` crash on another thread cannot kill the XPC
+         // connection mid-serialize and discard thousands of compiled pipelines.
+@@ -681,24 +1374,44 @@ impl Archive {
+                 }
+             }
+             // SAFETY: releasing the archive we own once all serialize attempts finish.
+-            unsafe { send!(archive, c"release"; -> ()) };
++            unsafe {
++                send!(archive, c"release"; -> ());
++                malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
++            }
+             last_err
+         };
+         if let Some(why) = written {
+             let _ = std::fs::remove_file(&part);
+             return Err(format!("{added} pipelines not written: {why}"));
+         }
+-        let finished = (|| -> std::io::Result<u64> {
++        let finished = (|| -> std::io::Result<(String, u64, FileStamp)> {
+             let digest = digest_file(&part)?;
+-            let len = std::fs::metadata(&part)?.len();
+-            let shard = self
+-                .folder
+-                .join(format!("s{secs:011}-{pid:07}-{n:05}-{digest:016x}.mtlar"));
+-            std::fs::rename(&part, shard)?;
+-            Ok(len)
++            let shard_name = format!("h{secs:011}-{pid:07}-{n:05}-{digest:016x}.mtlar");
++            let shard = self.folder.join(&shard_name);
++            std::fs::rename(&part, &shard)?;
++            let stamp = file_stamp(&shard)?;
++            Ok((shard_name, stamp.0, stamp))
+         })();
+         match finished {
+-            Ok(len) => Ok((added, len, started.elapsed().as_millis() as u64)),
++            Ok((shard_name, len, stamp)) => {
++                {
++                    let mut st = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
++                    st.hot.insert(
++                        0,
++                        (
++                            ShardEntry {
++                                name: shard_name.clone(),
++                                len,
++                                dead: false,
++                            },
++                            None,
++                        ),
++                    );
++                    st.verified.insert(shard_name, stamp);
++                    st.verified_dirty = true;
++                }
++                Ok((added, len, started.elapsed().as_millis() as u64))
++            }
+             Err(e) => {
+                 let _ = std::fs::remove_file(&part);
+                 Err(format!("{added} pipelines not written: {e}"))
+@@ -769,10 +1482,28 @@ pub unsafe fn request(p: &mut ArchiveParams) -> Result<(), String> {
+                         failed = Some(why);
+                         Archive {
+                             folder: PathBuf::new(),
+-                            lookup: std::ptr::null_mut(),
+                             shards: 0,
+                             removed: 0,
+                             device: 0,
++                            idle_evict_secs: 0,
++                            max_open_cold: DEFAULT_MAX_OPEN_COLD,
++                            cold_batch: DEFAULT_COLD_BATCH,
++                            cold_scan_limit: 0,
++                            lookup: Mutex::new(LookupState {
++                                hot: Vec::new(),
++                                cold: Vec::new(),
++                                open_cold: Vec::new(),
++                                cold_cursor: 0,
++                                bootstrap: false,
++                                verified: HashMap::new(),
++                                verified_dirty: false,
++                                active_lookups: 0,
++                                last_lookup: None,
++                                cold_opens: 0,
++                                burst_cold_hits: 0,
++                                evictions: 0,
++                            }),
++                            open_lock: Mutex::new(()),
+                             run: Mutex::new(Run {
+                                 archive: std::ptr::null_mut(),
+                                 added: 0,
+@@ -809,6 +1540,7 @@ pub unsafe fn request(p: &mut ArchiveParams) -> Result<(), String> {
+                 p.written = n;
+                 p.written_bytes = bytes;
+                 p.write_ms = ms;
++                a.maintain(false);
+             }
+             counts(p, a);
+             Ok(())
+@@ -861,17 +1593,11 @@ unsafe fn compute(device: Id, function: Id) -> Result<(Id, bool), String> {
+             )
+         };
+         let mut error: Id = std::ptr::null_mut();
+-        let mut found = std::ptr::null_mut();
+-        if let Some(lookup) = archive.and_then(Archive::lookup) {
+-            send!(desc, c"setBinaryArchives:", lookup => Id; -> ());
+-            found = make(FAIL_ON_MISS, &mut error);
+-            send!(desc, c"setBinaryArchives:", std::ptr::null_mut::<c_void>() => Id; -> ());
+-            error = std::ptr::null_mut();
+-        }
++        let found = match archive {
++            Some(a) => a.lookup_pso(desc, Kind::Compute, |e| make(FAIL_ON_MISS, e)),
++            None => std::ptr::null_mut(),
++        };
+         let result = if !found.is_null() {
+-            if let Some(a) = archive {
+-                a.hit();
+-            }
+             Ok((found, true))
+         } else {
+             let pso = crate::pipeline::compile_with_retry("compute", &mut error, |e| make(0, e));
+@@ -1015,7 +1741,176 @@ mod tests {
+             shard_digest("s01764590000-0012345-00001-00ff00ff00ff00ff.mtlar"),
+             Some(0x00ff_00ff_00ff_00ff)
+         );
++        assert_eq!(
++            shard_digest("h01764590000-0012345-00001-00ff00ff00ff00ff.mtlar"),
++            Some(0x00ff_00ff_00ff_00ff)
++        );
++        assert!(is_hot_shard_name(
++            "h01764590000-0012345-00001-00ff00ff00ff00ff.mtlar"
++        ));
++        assert!(!is_hot_shard_name(
++            "s01764590000-0012345-00001-00ff00ff00ff00ff.mtlar"
++        ));
+         assert_eq!(shard_digest("s01764590000-0012345-00001.part"), None);
+         assert_eq!(shard_digest("s1-2-3-xyz.mtlar"), None);
+     }
++
++    #[test]
++    fn lazy_archive_promotes_cold_hits_to_hot_tier_and_idle_evicts() {
++        unsafe extern "C" {
++            fn MTLCreateSystemDefaultDevice() -> Id;
++        }
++        let base = std::env::var_os("LARP_MAC_ROOT")
++            .map(|r| PathBuf::from(r).join("tmp"))
++            .unwrap_or_else(std::env::temp_dir);
++        let tmp = base.join(format!("victorymsc-archive-test-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&tmp);
++        std::fs::create_dir_all(&tmp).unwrap();
++
++        // SAFETY: Metal device + ObjC calls inside autorelease pool.
++        unsafe {
++            let pool = objc_autoreleasePoolPush();
++            let device = MTLCreateSystemDefaultDevice();
++            assert!(!device.is_null(), "no Metal device");
++
++            // Compile a real Metal compute kernel and write it as a cold `s*.mtlar` shard.
++            let mut sp = crate::source::SourceParams {
++                device: device as u64,
++                source: c"#include <metal_stdlib>\nusing namespace metal;\nkernel void k(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i + 7; }".as_ptr(),
++                library: 0,
++                error: [0; 256],
++            };
++            crate::source::compile(&mut sp).expect("compile kernel");
++            let fn_name = ns_string(c"k");
++            let func = send!(sp.library as Id, c"newFunctionWithName:", fn_name => Id; -> Id);
++            assert!(!func.is_null());
++
++            let desc_cls = objc_getClass(c"MTLComputePipelineDescriptor".as_ptr());
++            let desc = send!(send!(desc_cls, c"alloc"; -> Id), c"init"; -> Id);
++            send!(desc, c"setComputeFunction:", func => Id; -> ());
++
++            let mut err: Id = std::ptr::null_mut();
++            let cold_pso = send!(
++                device,
++                c"newComputePipelineStateWithDescriptor:options:reflection:error:",
++                desc => Id, 0u64 => u64, std::ptr::null_mut::<Id>() => *mut Id, &raw mut err => *mut Id;
++                -> Id
++            );
++            assert!(!cold_pso.is_null());
++            send!(cold_pso, c"release"; -> ());
++
++            let ad = send!(send!(objc_getClass(c"MTLBinaryArchiveDescriptor".as_ptr()), c"alloc"; -> Id), c"init"; -> Id);
++            let raw_arch = send!(device, c"newBinaryArchiveWithDescriptor:error:", ad => Id, &raw mut err => *mut Id; -> Id);
++            send!(ad, c"release"; -> ());
++            assert!(!raw_arch.is_null());
++            assert_ne!(
++                send!(raw_arch, c"addComputePipelineFunctionsWithDescriptor:error:", desc => Id, &raw mut err => *mut Id; -> i8),
++                0
++            );
++            let cold_part = tmp.join("cold.part");
++            assert_ne!(
++                send!(raw_arch, c"serializeToURL:error:", file_url(&cold_part) => Id, &raw mut err => *mut Id; -> i8),
++                0
++            );
++            send!(raw_arch, c"release"; -> ());
++            let digest = digest_file(&cold_part).unwrap();
++            let cold_shard = tmp.join(format!("s00000000001-0000001-00001-{digest:016x}.mtlar"));
++            std::fs::rename(&cold_part, &cold_shard).unwrap();
++
++            // Run 1 (bootstrap): open lazily -> 0 shards opened up front.
++            let a1 = open_in_folder(device as u64, tmp.clone(), 4096 << 20).unwrap();
++            {
++                let st = a1.lookup.lock().unwrap();
++                assert!(st.bootstrap);
++                assert!(st.open_cold.is_empty());
++                assert_eq!(st.cold.len(), 1);
++            }
++            // Lookup hits cold shard and promotes to hot_run.
++            let pso1 = a1.lookup_pso(desc, Kind::Compute, |e| {
++                send!(
++                    device,
++                    c"newComputePipelineStateWithDescriptor:options:reflection:error:",
++                    desc => Id, FAIL_ON_MISS => u64, std::ptr::null_mut::<Id>() => *mut Id, e as *mut Id => *mut Id;
++                    -> Id
++                )
++            });
++            assert!(!pso1.is_null(), "Run 1 cold lookup must hit");
++            send!(pso1, c"release"; -> ());
++            assert_eq!(a1.pending(), 1, "cold hit must promote into hot run archive");
++
++            // Serialize hot shard `h*.mtlar` and force idle eviction.
++            let (written, bytes, _) = a1.write(Duration::ZERO, Duration::ZERO).unwrap();
++            assert_eq!(written, 1);
++            assert!(bytes > 0);
++            let evicted = a1.maintain(true);
++            assert_eq!(evicted, 1, "cold shard must evict on idle");
++            {
++                let st = a1.lookup.lock().unwrap();
++                assert!(!st.bootstrap, "bootstrap must clear once hot shard exists");
++                assert!(st.open_cold.is_empty());
++                assert_eq!(st.hot.len(), 1);
++            }
++
++            // Run 2: open same folder -> finds hot shard, hits with ZERO cold shard opens!
++            let a2 = open_in_folder(device as u64, tmp.clone(), 4096 << 20).unwrap();
++            {
++                let st = a2.lookup.lock().unwrap();
++                assert!(!st.bootstrap);
++                assert_eq!(st.hot.len(), 1);
++                assert_eq!(st.cold.len(), 1);
++                assert!(!st.verified.is_empty(), "verified cache must persist across runs");
++            }
++            let pso2 = a2.lookup_pso(desc, Kind::Compute, |e| {
++                send!(
++                    device,
++                    c"newComputePipelineStateWithDescriptor:options:reflection:error:",
++                    desc => Id, FAIL_ON_MISS => u64, std::ptr::null_mut::<Id>() => *mut Id, e as *mut Id => *mut Id;
++                    -> Id
++                )
++            });
++            assert!(!pso2.is_null(), "Run 2 hot lookup must hit");
++            send!(pso2, c"release"; -> ());
++            assert_eq!(a2.pending(), 0, "hot hit must not re-promote");
++            {
++                let st = a2.lookup.lock().unwrap();
++                assert_eq!(st.cold_opens, 0, "Run 2 must open ZERO cold shards");
++            }
++            // A brand-new kernel missing from hot shards on Run 2 must NOT open cold shards
++            // by default (`cold_scan_limit == 0`), avoiding multi-second cold-shard stalls.
++            let mut sp2 = crate::source::SourceParams {
++                device: device as u64,
++                source: c"#include <metal_stdlib>\nusing namespace metal;\nkernel void k2(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i + 99; }".as_ptr(),
++                library: 0,
++                error: [0; 256],
++            };
++            crate::source::compile(&mut sp2).expect("compile kernel 2");
++            let func2 = send!(sp2.library as Id, c"newFunctionWithName:", ns_string(c"k2") => Id; -> Id);
++            let desc2 = send!(send!(desc_cls, c"alloc"; -> Id), c"init"; -> Id);
++            send!(desc2, c"setComputeFunction:", func2 => Id; -> ());
++            let pso_miss = a2.lookup_pso(desc2, Kind::Compute, |e| {
++                send!(
++                    device,
++                    c"newComputePipelineStateWithDescriptor:options:reflection:error:",
++                    desc2 => Id, FAIL_ON_MISS => u64, std::ptr::null_mut::<Id>() => *mut Id, e as *mut Id => *mut Id;
++                    -> Id
++                )
++            });
++            assert!(pso_miss.is_null(), "unarchived kernel must miss");
++            {
++                let st = a2.lookup.lock().unwrap();
++                assert_eq!(st.cold_opens, 0, "Run 2 miss must NOT scan cold shards when cold_scan=0");
++            }
++            send!(desc2, c"release"; -> ());
++            send!(func2, c"release"; -> ());
++            send!(sp2.library as Id, c"release"; -> ());
++            assert_eq!(a2.maintain(true), 1, "hot shard must evict on idle");
++
++            send!(desc, c"release"; -> ());
++            send!(func, c"release"; -> ());
++            send!(sp.library as Id, c"release"; -> ());
++            send!(device, c"release"; -> ());
++            objc_autoreleasePoolPop(pool);
++        }
++        let _ = std::fs::remove_dir_all(&tmp);
++    }
+ }
+diff --git a/crates/victorymsc-unix/src/pipeline.rs b/crates/victorymsc-unix/src/pipeline.rs
+index 20aec4b35d8b570ce75ef3e5e030525d826aafd9..cf2dd3236f31b09b03f248deccc55093688e70cb 100644
+--- a/crates/victorymsc-unix/src/pipeline.rs
++++ b/crates/victorymsc-unix/src/pipeline.rs
+@@ -456,15 +456,12 @@ unsafe fn mesh_pso(
+                 -> Id
+             )
+         };
+-        if let Some(lookup) = archive.and_then(Archive::lookup)
+-            && archive::responds(desc, c"setBinaryArchives:")
+-        {
+-            send!(desc, c"setBinaryArchives:", lookup => Id; -> ());
+-            let found = make(archive::FAIL_ON_MISS, error);
+-            send!(desc, c"setBinaryArchives:", std::ptr::null_mut::<c_void>() => Id; -> ());
++        if let Some(a) = archive {
++            let found = a.lookup_pso(desc, archive::Kind::Mesh, |e| {
++                make(archive::FAIL_ON_MISS, e)
++            });
+             *error = std::ptr::null_mut();
+             if !found.is_null() {
+-                archive.inspect(|a| a.hit());
+                 *hit = true;
+                 return found;
+             }
+@@ -491,21 +488,20 @@ unsafe fn render_pso(
+ ) -> Id {
+     // SAFETY: Objective-C messages with their methods' signatures.
+     unsafe {
+-        if let Some(lookup) = archive.and_then(Archive::lookup) {
+-            send!(desc, c"setBinaryArchives:", lookup => Id; -> ());
+-            let found = send!(
+-                device,
+-                c"newRenderPipelineStateWithDescriptor:options:reflection:error:",
+-                desc => Id,
+-                archive::FAIL_ON_MISS => u64,
+-                std::ptr::null_mut::<Id>() => *mut Id,
+-                error as *mut Id => *mut Id;
+-                -> Id
+-            );
+-            send!(desc, c"setBinaryArchives:", std::ptr::null_mut::<c_void>() => Id; -> ());
++        if let Some(a) = archive {
++            let found = a.lookup_pso(desc, archive::Kind::Render, |e| {
++                send!(
++                    device,
++                    c"newRenderPipelineStateWithDescriptor:options:reflection:error:",
++                    desc => Id,
++                    archive::FAIL_ON_MISS => u64,
++                    std::ptr::null_mut::<Id>() => *mut Id,
++                    e as *mut Id => *mut Id;
++                    -> Id
++                )
++            });
+             *error = std::ptr::null_mut();
+             if !found.is_null() {
+-                archive.inspect(|a| a.hit());
+                 *hit = true;
+                 return found;
+             }
+diff --git a/crates/victorymsc-unix/src/sizes.rs b/crates/victorymsc-unix/src/sizes.rs
+index b83e5448c5e7466f877421d1823a12432dd31c2d..c7f0ab465404a8d6aeaeb86f19803dce75657fac 100644
+--- a/crates/victorymsc-unix/src/sizes.rs
++++ b/crates/victorymsc-unix/src/sizes.rs
+@@ -42,49 +42,226 @@ struct SizeAndAlign {
+     align: u64,
+ }
+ 
+-/// Fills `p.size` and `p.align`.
++/// `MTLHeapTypePlacement`.
++const HEAP_TYPE_PLACEMENT: i64 = 1;
++/// `MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked`.
++/// Placement heaps default to untracked when `Default` (0) is passed; explicit
++/// `Tracked` (2 << 8 = 0x200) keeps Metal's cross-encoder and MetalFX cache
++/// synchronization active for aliased textures.
++const PRIVATE_TRACKED: u64 = 0x220;
++
++/// Builds a retained `MTLTextureDescriptor` from `p`'s texture fields.
++///
++/// Disables `allowGPUOptimizedContents` (Apple Silicon AFBC lossless texture
++/// compression) so aliased textures inside an `MTLHeapTypePlacement` heap never
++/// decode stale compression metadata left behind by an overlapping texture.
+ ///
+ /// # Safety
+-/// `p.device` is a live `id<MTLDevice>`.
++/// An autorelease pool is in place.
++unsafe fn texture_descriptor(p: &SizeParams, options: u64) -> Id {
++    // SAFETY: MTLTextureDescriptor methods with their signatures.
++    unsafe {
++        let class = objc_getClass(c"MTLTextureDescriptor".as_ptr());
++        let d = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
++        send!(d, c"setTextureType:", u64::from(p.texture_type) => u64; -> ());
++        send!(d, c"setPixelFormat:", u64::from(p.pixel_format) => u64; -> ());
++        send!(d, c"setWidth:", u64::from(p.width.max(1)) => u64; -> ());
++        send!(d, c"setHeight:", u64::from(p.height.max(1)) => u64; -> ());
++        send!(d, c"setDepth:", u64::from(p.depth.max(1)) => u64; -> ());
++        send!(d, c"setArrayLength:", u64::from(p.array_length.max(1)) => u64; -> ());
++        send!(d, c"setMipmapLevelCount:", u64::from(p.mips.max(1)) => u64; -> ());
++        send!(d, c"setSampleCount:", u64::from(p.samples.max(1)) => u64; -> ());
++        send!(d, c"setUsage:", u64::from(p.usage) => u64; -> ());
++        send!(d, c"setResourceOptions:", options => u64; -> ());
++        send!(d, c"setAllowGPUOptimizedContents:", false => bool; -> ());
++        d
++    }
++}
++
++/// Handles unix call 7 (`SizeParams`):
++/// - `kind == 0`: buffer `heapBufferSizeAndAlignWithLength:options:` -> `(size, align)`
++/// - `kind == 1`: texture `heapTextureSizeAndAlignWithDescriptor:` -> `(size, align)`
++/// - `kind == 2`: create a private untracked `MTLHeapTypePlacement` heap of `length` bytes on
++///   `device` -> `size = id<MTLHeap>`, `align = heap.size`
++/// - `kind == 3`: create a placed texture inside `id<MTLHeap>` (`device`) at byte offset `length`
++///   -> `size = id<MTLTexture>`, `align = gpuResourceID._impl`
++///
++/// # Safety
++/// `p.device` is a live `id<MTLDevice>` (kinds 0..=2) or `id<MTLHeap>` (kind 3).
+ pub unsafe fn size_and_align(p: &mut SizeParams) -> Result<(), String> {
+     // SAFETY: Objective-C messages with their methods' signatures (the
+     // 16-byte struct comes back in registers, so through objc_msgSend); the
+     // descriptor is released here, the pool takes the rest.
+     unsafe {
+         let pool = objc_autoreleasePoolPush();
+-        let device = p.device as Id;
+-        let got = if p.kind == 0 {
+-            send!(
+-                device,
+-                c"heapBufferSizeAndAlignWithLength:options:",
+-                p.length.max(1) => u64,
+-                p.options => u64;
+-                -> SizeAndAlign
+-            )
+-        } else {
+-            let class = objc_getClass(c"MTLTextureDescriptor".as_ptr());
+-            let d = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
+-            send!(d, c"setTextureType:", u64::from(p.texture_type) => u64; -> ());
+-            send!(d, c"setPixelFormat:", u64::from(p.pixel_format) => u64; -> ());
+-            send!(d, c"setWidth:", u64::from(p.width.max(1)) => u64; -> ());
+-            send!(d, c"setHeight:", u64::from(p.height.max(1)) => u64; -> ());
+-            send!(d, c"setDepth:", u64::from(p.depth.max(1)) => u64; -> ());
+-            send!(d, c"setArrayLength:", u64::from(p.array_length.max(1)) => u64; -> ());
+-            send!(d, c"setMipmapLevelCount:", u64::from(p.mips.max(1)) => u64; -> ());
+-            send!(d, c"setSampleCount:", u64::from(p.samples.max(1)) => u64; -> ());
+-            send!(d, c"setUsage:", u64::from(p.usage) => u64; -> ());
+-            send!(d, c"setResourceOptions:", p.options => u64; -> ());
+-            let got =
+-                send!(device, c"heapTextureSizeAndAlignWithDescriptor:", d => Id; -> SizeAndAlign);
+-            send!(d, c"release"; -> ());
+-            got
++        let result = match p.kind {
++            0 => {
++                let got = send!(
++                    p.device as Id,
++                    c"heapBufferSizeAndAlignWithLength:options:",
++                    p.length.max(1) => u64,
++                    p.options => u64;
++                    -> SizeAndAlign
++                );
++                if got.size == 0 {
++                    Err("Metal gives this resource no size".into())
++                } else {
++                    p.size = got.size;
++                    p.align = got.align;
++                    Ok(())
++                }
++            }
++            1 => {
++                let d = texture_descriptor(p, p.options);
++                let got = send!(
++                    p.device as Id,
++                    c"heapTextureSizeAndAlignWithDescriptor:",
++                    d => Id;
++                    -> SizeAndAlign
++                );
++                send!(d, c"release"; -> ());
++                if got.size == 0 {
++                    Err("Metal gives this resource no size".into())
++                } else {
++                    p.size = got.size;
++                    p.align = got.align;
++                    Ok(())
++                }
++            }
++            2 => {
++                let size = p.length.max(4096);
++                let opts = if p.options != 0 {
++                    p.options
++                } else {
++                    PRIVATE_TRACKED
++                };
++                let class = objc_getClass(c"MTLHeapDescriptor".as_ptr());
++                let hd = send!(send!(class, c"alloc"; -> Id), c"init"; -> Id);
++                send!(hd, c"setType:", HEAP_TYPE_PLACEMENT => i64; -> ());
++                send!(hd, c"setResourceOptions:", opts => u64; -> ());
++                send!(hd, c"setSize:", size => u64; -> ());
++                let heap = send!(p.device as Id, c"newHeapWithDescriptor:", hd => Id; -> Id);
++                send!(hd, c"release"; -> ());
++                if heap.is_null() {
++                    Err(format!("Metal made no placement heap of {size} bytes"))
++                } else {
++                    let actual = send!(heap, c"size"; -> u64);
++                    p.size = heap as u64;
++                    p.align = actual;
++                    Ok(())
++                }
++            }
++            3 => {
++                let opts = if p.options != 0 {
++                    p.options
++                } else {
++                    PRIVATE_TRACKED
++                };
++                let d = texture_descriptor(p, opts);
++                let tex = send!(
++                    p.device as Id,
++                    c"newTextureWithDescriptor:offset:",
++                    d => Id,
++                    p.length => u64;
++                    -> Id
++                );
++                send!(d, c"release"; -> ());
++                if tex.is_null() {
++                    Err(format!(
++                        "Metal placed no texture at offset {} ({}x{} fmt={})",
++                        p.length, p.width, p.height, p.pixel_format
++                    ))
++                } else {
++                    let res_id = send!(tex, c"gpuResourceID"; -> u64);
++                    p.size = tex as u64;
++                    p.align = res_id;
++                    Ok(())
++                }
++            }
++            other => Err(format!("unknown size_and_align kind {other}")),
+         };
+         objc_autoreleasePoolPop(pool);
+-        if got.size == 0 {
+-            return Err("Metal gives this resource no size".into());
++        result
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn placement_heap_aliases_color_and_depth_textures() {
++        unsafe extern "C" {
++            fn MTLCreateSystemDefaultDevice() -> Id;
++        }
++        // SAFETY: live Metal device inside autorelease pool.
++        unsafe {
++            let pool = objc_autoreleasePoolPush();
++            let dev = MTLCreateSystemDefaultDevice();
++            assert!(!dev.is_null());
++
++            let make_query = |kind, fmt, usage| SizeParams {
++                device: dev as u64,
++                kind,
++                texture_type: 2, // MTLTextureType2D
++                pixel_format: fmt,
++                width: 512,
++                height: 512,
++                depth: 1,
++                array_length: 1,
++                mips: 1,
++                samples: 1,
++                usage,
++                options: PRIVATE_TRACKED,
++                length: 0,
++                size: 0,
++                align: 0,
++                error: [0; 256],
++            };
++            // RGBA16Float (115) & Depth32Float_Stencil8 (260)
++            let mut q_color = make_query(1, 115, 1 | 4 | 16);
++            size_and_align(&mut q_color).unwrap();
++            let mut q_depth = make_query(1, 260, 1 | 4 | 16);
++            size_and_align(&mut q_depth).unwrap();
++            let heap_bytes = q_color.size.max(q_depth.size).next_multiple_of(65536);
++
++            let mut q_heap = SizeParams {
++                device: dev as u64,
++                kind: 2,
++                length: heap_bytes,
++                options: PRIVATE_TRACKED,
++                ..make_query(2, 0, 0)
++            };
++            size_and_align(&mut q_heap).unwrap();
++            assert_ne!(q_heap.size, 0);
++            assert!(q_heap.align >= heap_bytes);
++            let heap = q_heap.size as Id;
++
++            let mut p_color = SizeParams {
++                device: heap as u64,
++                kind: 3,
++                length: 0,
++                ..q_color
++            };
++            size_and_align(&mut p_color).unwrap();
++            assert_ne!(p_color.size, 0);
++            assert_ne!(p_color.align, 0);
++
++            let mut p_depth = SizeParams {
++                device: heap as u64,
++                kind: 3,
++                length: 0,
++                ..q_depth
++            };
++            size_and_align(&mut p_depth).unwrap();
++            assert_ne!(p_depth.size, 0);
++            assert_ne!(p_depth.align, 0);
++
++            send!(p_color.size as Id, c"release"; -> ());
++            send!(p_depth.size as Id, c"release"; -> ());
++            send!(heap, c"release"; -> ());
++            send!(dev, c"release"; -> ());
++            objc_autoreleasePoolPop(pool);
+         }
+-        p.size = got.size;
+-        p.align = got.align;
+-        Ok(())
+     }
+ }

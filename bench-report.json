@@ -1,0 +1,147 @@
+{
+  "baseline_commits": {
+    "VIne": "edd9b20",
+    "larp": "254f144"
+  },
+  "rounds": 2,
+  "baseline": {
+    "w1_tbdr_1080p_multipass": {
+      "samples": 2,
+      "fps": 84.315,
+      "mean_ms": 11.859,
+      "median_ms": 11.691,
+      "p95_ms": 12.468,
+      "p99_ms": 13.227,
+      "total_ms": 3558.062,
+      "draws_per_frame": 3000
+    },
+    "w2_1080p_gpu_throughput_baseline": {
+      "samples": 2,
+      "fps": 199.835,
+      "mean_ms": 5.004,
+      "median_ms": 4.87,
+      "p95_ms": 5.514,
+      "p99_ms": 6.375,
+      "total_ms": 1501.402,
+      "backend": "own_1080p_sync"
+    },
+    "w2_1080p_upscale_baseline_own": {
+      "samples": 2,
+      "fps": 119.98,
+      "mean_ms": 8.335,
+      "median_ms": 8.655,
+      "p95_ms": 9.081,
+      "p99_ms": 9.214,
+      "total_ms": 2500.497,
+      "backend": "own_1080p_sync"
+    },
+    "w3_uma_residency_and_churn": {
+      "samples": 2,
+      "total_ms": 2364.705,
+      "pieces_churn_ms": 81.229,
+      "shadow_loose_ms": 12.111,
+      "barriers_copy_ms": 5.087,
+      "evict_sweep_ms": 1805.072,
+      "rounds": 12,
+      "loose_windows": 64,
+      "textures_1080p": 8
+    }
+  },
+  "optimized": {
+    "w1_tbdr_1080p_multipass": {
+      "samples": 2,
+      "fps": 119.975,
+      "mean_ms": 8.334,
+      "median_ms": 8.352,
+      "p95_ms": 8.663,
+      "p99_ms": 9.681,
+      "total_ms": 2500.448,
+      "draws_per_frame": 3000
+    },
+    "w1_tbdr_renderpass_msaa_1080p": {
+      "samples": 2,
+      "fps": 120.005,
+      "mean_ms": 8.332,
+      "median_ms": 8.377,
+      "p95_ms": 9.132,
+      "p99_ms": 9.558,
+      "total_ms": 2499.954,
+      "msaa": 4
+    },
+    "w2_1080p_gpu_throughput_opt": {
+      "samples": 2,
+      "fps": 303.54,
+      "mean_ms": 3.229,
+      "median_ms": 0.574,
+      "p95_ms": 6.991,
+      "p99_ms": 7.26,
+      "total_ms": 988.362,
+      "backend": "metalfx_temporal+frame_interp_2x"
+    },
+    "w2_1080p_upscale_only_opt": {
+      "samples": 2,
+      "fps": 119.97,
+      "mean_ms": 8.335,
+      "median_ms": 8.173,
+      "p95_ms": 9.457,
+      "p99_ms": 9.67,
+      "total_ms": 2500.593,
+      "backend": "metalfx_temporal"
+    },
+    "w2_1080p_upscale_plus_fg_opt": {
+      "samples": 2,
+      "fps": 120.01,
+      "mean_ms": 8.332,
+      "median_ms": 8.212,
+      "p95_ms": 9.339,
+      "p99_ms": 9.704,
+      "total_ms": 2499.853,
+      "backend": "metalfx_temporal+frame_interp_2x"
+    },
+    "w3_uma_residency_and_churn": {
+      "samples": 2,
+      "total_ms": 2579.495,
+      "pieces_churn_ms": 308.213,
+      "shadow_loose_ms": 38.641,
+      "barriers_copy_ms": 5.021,
+      "evict_sweep_ms": 1805.591,
+      "rounds": 12,
+      "loose_windows": 64,
+      "textures_1080p": 8
+    }
+  },
+  "footprint_mb": {
+    "baseline": {
+      "peak_before_evict": {
+        "samples": 2,
+        "ioaccel_mb": 512.0,
+        "unmapped_gfx_mb": 102.0,
+        "phys_footprint_mb": 894.5,
+        "phys_peak_mb": 895.5
+      },
+      "post_idle_reclaim": {
+        "samples": 2,
+        "ioaccel_mb": 509.0,
+        "unmapped_gfx_mb": 96.0,
+        "phys_footprint_mb": 885.5,
+        "phys_peak_mb": 895.5
+      }
+    },
+    "optimized": {
+      "peak_before_evict": {
+        "samples": 2,
+        "ioaccel_mb": 263.0,
+        "unmapped_gfx_mb": 102.0,
+        "phys_footprint_mb": 683.5,
+        "phys_peak_mb": 1196.0
+      },
+      "post_idle_reclaim": {
+        "samples": 2,
+        "ioaccel_mb": 128.875,
+        "unmapped_gfx_mb": 96.0,
+        "phys_footprint_mb": 543.5,
+        "phys_peak_mb": 1196.0
+      }
+    }
+  }
+}

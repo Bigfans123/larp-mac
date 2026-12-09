@@ -1,0 +1,182 @@
+# larp-mac
+
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+English | [简体中文](README.zh-CN.md)
+
+Runs [larp](https://github.com/larpcity/larp) on Apple Silicon Macs. larp is a compatibility layer that
+runs an Xbox Series title natively on Windows from files the user supplies. larp-mac pairs it with
+[VIne](https://github.com/EleshVaishnav/VIne), a Direct3D 12-on-Metal layer, adds patches to both for
+Macs with 16 GB of unified memory, and comes with a native macOS launcher.
+
+**This repository contains no game files, code or assets**, and no keys or means of decrypting any. You
+need your own lawfully obtained copy of the game. It is not affiliated with or endorsed by the game's
+developer or publisher, Microsoft, Apple, or any project named below.
+
+> **Status: experimental.** Developed and tested on one machine: Apple M6, 16 GB, macOS 27. It runs the
+> title's world with hardware ray tracing, at about 17 fps in the scene we measure. See [Performance](#performance).
+
+---
+
+## How This Relates to Other Projects
+
+larp-mac is an independent, unofficial downstream of three projects. It is not a release of any of them:
+please report problems with larp-mac here, not to them.
+
+| Project | What it is | What larp-mac does with it | License |
+|---|---|---|---|
+| **[larpcity/larp](https://github.com/larpcity/larp)** (LarpCity) | The compatibility layer itself | **Base.** v1.2.3 (`eb85fe3`) plus [11 patches](patches/larp) | GPL-3.0-or-later |
+| **[EleshVaishnav/VIne](https://github.com/EleshVaishnav/VIne)** | Direct3D 12 on Metal, and the CrossOver Wine build | **Base.** Commit `3f07583` plus [9 patches](patches/VIne) | GPL-3.0 |
+| **[virtual-67/Virtual](https://github.com/virtual-67/Virtual)** | A native macOS launcher for Windows programs | **The launcher derives from it** (v0.9.9, `f29f9f2`); [details](launcher/src/UPSTREAM_NOTICE.md) | LGPL-2.1-or-later |
+
+```text
+  launcher (Swift, from Virtual)
+      └─ run-larp-metal.sh
+           └─ CrossOver Wine on Rosetta 2 (built by VIne's scripts)
+                └─ larp.exe (larp + patches)
+                     └─ d3d12.dll / dxgi.dll / victoryfx (VIne + patches)
+                          └─ Metal, MetalFX, Metal ray tracing
+```
+
+**Not all of the patches are our own work.** Four of the larp patches bring in fixes and optimizations
+that larp's contributors made after v1.2.3. They are listed with their authors in
+**[docs/upstream-ports.md](docs/upstream-ports.md)**. Code ported from elsewhere is under [Credits](#credits).
+
+We keep patches rather than copies of the two source trees, so that what is changed here, and what is
+upstream's, stays plain to see.
+
+---
+
+## What the Patches Add
+
+**larp**
+- Title memory used in place on unified memory, instead of a second copy for the GPU, and memory budgets for 16 GB Macs.
+- MetalFX upscaling and 2x frame interpolation.
+- Fixes for shader translation on Apple GPUs (mesh shader limits, denormals, image size queries) and for Wine's HLSL compiler.
+- A stand-in for ray-traced ambient light when hardware ray tracing is off (ported from VIne).
+- Concurrent DirectStorage reads that also work on Wine's `Z:` drive, and the [changes ported from upstream](docs/upstream-ports.md).
+
+**VIne**
+- The Direct3D 12 interfaces larp needs, including Enhanced Barriers.
+- DXR 1.1 inline ray tracing on Metal's hardware ray tracing.
+- MetalFX scalers and frame interpolation, hardware occlusion queries, and placed-heap aliasing.
+- Fewer render passes and encoders, and lower memory use for pipeline archives.
+- Two Wine patches: one for a race that let threads read zeroed memory while a file was being mapped, one for narrow system call arguments under clang 21.
+
+---
+
+## Building
+
+You need an Apple Silicon Mac, Xcode Command Line Tools, Rosetta 2, and roughly 60 GB of free space.
+Everything stays inside this folder, except a link VIne's build needs at `~/Library/Caches/victory-macos`.
+
+> These steps are written from our working setup. The source step is tested from scratch;
+> a full build on a clean Mac is not yet.
+
+**1. Sources.** Clones larp and VIne at the commits above, applies the patches, and verifies the result.
+
+```zsh
+git clone https://github.com/Bigfans123/larp-mac.git
+cd larp-mac
+./setup-sources.sh
+```
+
+**2. Toolchains**, under `toolchains/`:
+
+- **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases)**: unpack a macOS build so that `toolchains/llvm-mingw/bin` exists. We use one with clang 23.1.7.
+- **Rust 1.98.1**, with [rustup](https://rustup.rs) installed. `env.sh` points it at `toolchains/rustup`:
+
+```zsh
+source ./env.sh
+rustup toolchain install 1.98.1 --profile minimal -t x86_64-pc-windows-gnullvm -t x86_64-apple-darwin
+```
+
+**3. Files to download yourself.** They are not ours to redistribute:
+
+- **larp v1.2.3** from [larp's releases](https://github.com/larpcity/larp/releases): unpack it so that `runtime/larp/Larp/bin/larp.exe` exists. Its compiled replacement shaders are used, as the shader compiler has no macOS build here.
+- **Game Porting Toolkit 4.0 beta 3 or newer** from [Apple](https://developer.apple.com/download/all/?q=game%20porting%20toolkit): put the `.dmg` in `downloads/`. Apple's license applies.
+
+**4. Build.**
+
+```zsh
+./build-engine.sh             # larp.exe and the Metal layer
+./build-wine.sh               # CrossOver Wine; 30-45 minutes the first time
+./build-engine.sh             # again, to install the Metal layer into Wine
+./launcher/src/build-app.sh   # the launcher
+```
+
+---
+
+## Running
+
+Open `launcher/LarpMacLauncher.app`, choose your game folder and executable, and start with the
+16 GB preset. Or from a terminal:
+
+```zsh
+./run-larp-metal.sh --version
+./run-larp-metal.sh run 'Z:\path\to\your\game.exe' --execute --console series-s
+```
+
+The first start compiles shaders and takes several minutes; later ones reuse the cache.
+
+| Option or variable | Effect |
+|---|---|
+| `--official` | Runs the stock larp v1.2.3 instead of the patched build, to compare |
+| `--boost` | Favors frame rate and low memory over picture quality |
+| `VICTORY_D3D12_RT=0` | Turns hardware ray tracing off |
+| `LARP_UPSCALER`, `LARP_UPSCALER_SCALE` | Upscaler (`metalfx`, `off`, ...) and its quality |
+| `LARP_FRAME_GENERATOR`, `LARP_FRAME_GENERATION` | Frame generation (`metalfx`) and its factor (`2x`) |
+
+The defaults are in [`run-larp-metal.sh`](run-larp-metal.sh). larp's own variables are described in
+[its documentation](https://github.com/larpcity/larp/blob/main/docs/environment-variables.md).
+
+---
+
+## Performance
+
+All numbers are from one Apple M6 with 16 GB.
+
+**In the title**, at a fixed scene with ray tracing, the median is about 17 fps. 95% of frames take less than about 91 ms.
+
+**Synthetic benchmarks** ([full report](bench-report.md), `bench-m6.sh`) compare an early version of
+the patches with a later one, not with upstream. They predate the latest patches.
+
+| Test | Before | After |
+|---|---:|---:|
+| 1080p, many render passes | 84 fps | 120 fps (display limit) |
+| 1080p GPU throughput, uncapped, with MetalFX and 2x interpolation | 200 fps | 304 fps |
+| Memory footprint after idle reclaim | 886 MB | 544 MB |
+| Peak memory footprint | 896 MB | 1196 MB (worse) |
+| Allocating and freeing 64 MiB pools | 81 ms | 308 ms (worse) |
+
+---
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `patches/` | Our changes to larp and VIne, in order |
+| `launcher/src/` | The macOS launcher |
+| `setup-sources.sh`, `build-*.sh`, `run-larp-metal.sh`, `env.sh` | Setup, build and run |
+| `docs/upstream-ports.md` | Changes ported from upstream larp, with authors |
+| `repos/`, `toolchains/`, `runtime/`, `downloads/`, `cache/`, `tmp/` | Local only, never committed |
+
+`.gitignore` is an allow-list: a new file is not committed until it is named there. Logs and
+`launcher/config.json` contain your local paths, so check them before sharing.
+
+---
+
+## Credits
+
+- **larp / LarpCity** and [its contributors](https://github.com/larpcity/larp#credits-contributors--license), and **CNF**, whose original `larp` it started from.
+- **VIctory** by Marvisak and contributors, the project larp is a modified version of.
+- **VIne** by Elesh Vaishnav and contributors. The ambient light stand-ins and mesh shader sizing in our larp patches are ported from it; VIne's are in turn from **Belobug**'s fork and **avatarmanz**'s screen-space estimator.
+- **Virtual** by Daniel Özdek.
+- **ReVIctory** (staticman256), **Victory-xmem** and **CNF-Larp**: parts of the changes ported from upstream larp come from these.
+- **[Darner](https://github.com/tyr0nsur/Darner)** and **XCL**, which larp builds on or refers to.
+- **[Wine](https://www.winehq.org)**, **CodeWeavers** for CrossOver's sources, **[DXMT](https://github.com/3Shain/dxmt)** for `winemetal`, **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)**, and Apple's Game Porting Toolkit. These are downloaded or built locally, not included.
+
+## License
+
+- Everything except the launcher, including the patches: **GPL-3.0-or-later**, see [LICENSE](LICENSE). Patches to VIne are under VIne's GPL-3.0 license. The changes to Wine inside them are under Wine's LGPL-2.1-or-later.
+- `launcher/src/`: **LGPL-2.1-or-later**, see [launcher/src/LICENSE](launcher/src/LICENSE).

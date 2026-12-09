@@ -1,0 +1,166 @@
+# larp-mac
+
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+[English](README.md) | 简体中文
+
+让 [larp](https://github.com/larpcity/larp) 在 Apple Silicon Mac 上运行。larp 是一个兼容层，用用户自己提供的文件，在 Windows 上原生运行一款 Xbox Series 游戏。larp-mac 把它和 Direct3D 12 转 Metal 的 [VIne](https://github.com/EleshVaishnav/VIne) 组合起来，为 16 GB 统一内存的 Mac 给两者打了补丁，并附带一个原生 macOS 启动器。
+
+**本仓库不含任何游戏文件、代码或素材**，也不含密钥或解密手段。你需要自备合法取得的游戏。本项目与该游戏的开发商、发行商，以及微软、苹果和下文提到的任何项目均无隶属关系，也未获其认可。
+
+> **状态：实验性。** 只在一台机器上开发和测试过：Apple M6、16 GB、macOS 27。可以开着硬件光追进入游戏世界，在我们测量的场景里约 17 fps，见[性能](#性能)。
+
+---
+
+## 与其他项目的关系
+
+larp-mac 是以下三个项目的独立、非官方下游，不是其中任何一个的发行版。larp-mac 的问题请反馈到这里，不要去打扰上游。
+
+| 项目 | 是什么 | larp-mac 怎么用它 | 许可证 |
+|---|---|---|---|
+| **[larpcity/larp](https://github.com/larpcity/larp)**（LarpCity） | 兼容层本体 | **基础项目**：v1.2.3（`eb85fe3`）加 [11 个补丁](patches/larp) | GPL-3.0-or-later |
+| **[EleshVaishnav/VIne](https://github.com/EleshVaishnav/VIne)** | Direct3D 12 转 Metal，以及 CrossOver Wine 的构建 | **基础项目**：提交 `3f07583` 加 [9 个补丁](patches/VIne) | GPL-3.0 |
+| **[virtual-67/Virtual](https://github.com/virtual-67/Virtual)** | 运行 Windows 程序的原生 macOS 启动器 | **启动器由它改写而来**（v0.9.9，`f29f9f2`），[详情](launcher/src/UPSTREAM_NOTICE.md) | LGPL-2.1-or-later |
+
+```text
+  启动器（Swift，源自 Virtual）
+      └─ run-larp-metal.sh
+           └─ Rosetta 2 上的 CrossOver Wine（由 VIne 的脚本构建）
+                └─ larp.exe（larp + 补丁）
+                     └─ d3d12.dll / dxgi.dll / victoryfx（VIne + 补丁）
+                          └─ Metal、MetalFX、Metal 光线追踪
+```
+
+**补丁并不全是我们的成果。** larp 的补丁里有 4 个，搬来的是 larp 贡献者在 v1.2.3 之后做的修复和优化，逐项列在 **[docs/upstream-ports.md](docs/upstream-ports.md)**，并注明作者。移植自其他项目的代码见[致谢](#致谢)。
+
+仓库只存补丁，不存两份上游源码的副本，这样哪些是这里改的、哪些属于上游，一目了然。
+
+---
+
+## 补丁做了什么
+
+**larp**
+- 在统一内存上原地使用游戏内存，不再为 GPU 多存一份；为 16 GB Mac 设定内存预算。
+- MetalFX 超分和 2 倍插帧。
+- 修复 Apple GPU 上的着色器转换问题（网格着色器限制、非规格化数、图像尺寸查询），并兼容 Wine 的 HLSL 编译器。
+- 关闭硬件光追时的环境光替代方案（移植自 VIne）。
+- DirectStorage 并发读取，在 Wine 的 `Z:` 盘上同样生效；以及[从上游移植的改动](docs/upstream-ports.md)。
+
+**VIne**
+- 补齐 larp 需要的 Direct3D 12 接口，包括 Enhanced Barriers。
+- 用 Metal 硬件光追实现 DXR 1.1 内联光线追踪。
+- MetalFX 超分与插帧、硬件遮挡查询、placed heap 内存复用。
+- 减少渲染通道和编码器数量，降低管线缓存的内存占用。
+- 两个 Wine 补丁：一个修复映射文件时其他线程可能读到全零内存的竞态，一个处理 clang 21 下的窄系统调用参数。
+
+---
+
+## 构建
+
+需要 Apple Silicon Mac、Xcode Command Line Tools、Rosetta 2 和大约 60 GB 可用空间。所有内容都留在本文件夹内，只有 VIne 构建所需的一个链接位于 `~/Library/Caches/victory-macos`。
+
+> 以下步骤按我们现有的可用环境整理。获取源码这一步已从零测试过，在全新 Mac 上的完整构建还没有。
+
+**1. 源码。** 按上表的提交克隆 larp 和 VIne，打上补丁并校验结果。
+
+```zsh
+git clone https://github.com/Bigfans123/larp-mac.git
+cd larp-mac
+./setup-sources.sh
+```
+
+**2. 工具链**，放在 `toolchains/` 下：
+
+- **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases)**：解压 macOS 版，使 `toolchains/llvm-mingw/bin` 存在。我们用的版本是 clang 23.1.7。
+- **Rust 1.98.1**，需先装好 [rustup](https://rustup.rs)。`env.sh` 会让它使用 `toolchains/rustup`：
+
+```zsh
+source ./env.sh
+rustup toolchain install 1.98.1 --profile minimal -t x86_64-pc-windows-gnullvm -t x86_64-apple-darwin
+```
+
+**3. 需要自行下载的文件**，我们无权再分发：
+
+- **larp v1.2.3**：从 [larp 的 Releases](https://github.com/larpcity/larp/releases) 下载并解压，使 `runtime/larp/Larp/bin/larp.exe` 存在。构建会用到其中已编译的替换着色器，因为这里没有 macOS 版的着色器编译器。
+- **Game Porting Toolkit 4.0 beta 3 或更新版本**：从[苹果](https://developer.apple.com/download/all/?q=game%20porting%20toolkit)下载 `.dmg`，放进 `downloads/`，须遵守苹果的许可条款。
+
+**4. 编译。**
+
+```zsh
+./build-engine.sh             # larp.exe 和 Metal 层
+./build-wine.sh               # CrossOver Wine，首次约 30-45 分钟
+./build-engine.sh             # 再跑一次，把 Metal 层装进 Wine
+./launcher/src/build-app.sh   # 启动器
+```
+
+---
+
+## 运行
+
+打开 `launcher/LarpMacLauncher.app`，选择你的游戏文件夹和可执行文件，先用 16 GB 预设启动。也可以用终端：
+
+```zsh
+./run-larp-metal.sh --version
+./run-larp-metal.sh run 'Z:\path\to\your\game.exe' --execute --console series-s
+```
+
+首次启动要编译着色器，需要几分钟，之后会复用缓存。
+
+| 选项或变量 | 作用 |
+|---|---|
+| `--official` | 改用原版 larp v1.2.3，便于对比 |
+| `--boost` | 优先帧率和低内存占用，牺牲画质 |
+| `VICTORY_D3D12_RT=0` | 关闭硬件光追 |
+| `LARP_UPSCALER`、`LARP_UPSCALER_SCALE` | 超分方式（`metalfx`、`off` 等）及质量档位 |
+| `LARP_FRAME_GENERATOR`、`LARP_FRAME_GENERATION` | 插帧方式（`metalfx`）及倍数（`2x`） |
+
+默认值见 [`run-larp-metal.sh`](run-larp-metal.sh)，larp 自身的变量见[它的文档](https://github.com/larpcity/larp/blob/main/docs/environment-variables.md)。
+
+---
+
+## 性能
+
+所有数据都来自同一台 16 GB 的 Apple M6。
+
+**游戏内**：固定场景、开启光追，中位数约 17 fps，95% 的帧耗时低于约 91 ms。
+
+**合成基准**（[完整报告](bench-report.md)，`bench-m6.sh`）对比的是补丁的早期版本和较新版本，不是和上游对比，也不包含最新的几个补丁。
+
+| 测试 | 之前 | 之后 |
+|---|---:|---:|
+| 1080p 多渲染通道 | 84 fps | 120 fps（到达显示上限） |
+| 1080p GPU 吞吐，不限帧，含 MetalFX 和 2 倍插帧 | 200 fps | 304 fps |
+| 空闲回收后的内存占用 | 886 MB | 544 MB |
+| 内存占用峰值 | 896 MB | 1196 MB（变差） |
+| 反复分配和释放 64 MiB 内存池 | 81 ms | 308 ms（变差） |
+
+---
+
+## 目录结构
+
+| 路径 | 内容 |
+|---|---|
+| `patches/` | 我们对 larp 和 VIne 的改动，按顺序排列 |
+| `launcher/src/` | macOS 启动器 |
+| `setup-sources.sh`、`build-*.sh`、`run-larp-metal.sh`、`env.sh` | 准备、构建和运行 |
+| `docs/upstream-ports.md` | 从上游 larp 移植的改动及作者 |
+| `repos/`、`toolchains/`、`runtime/`、`downloads/`、`cache/`、`tmp/` | 仅在本地，不提交 |
+
+`.gitignore` 采用白名单：新文件要先写进去才会被提交。日志和 `launcher/config.json` 含有你的本地路径，分享前请先检查。
+
+---
+
+## 致谢
+
+- **larp / LarpCity** 及[其贡献者](https://github.com/larpcity/larp#credits-contributors--license)，以及最初的 `larp` 作者 **CNF**。
+- **VIctory**，作者 Marvisak 及贡献者，larp 就是由它修改而来。
+- **VIne**，作者 Elesh Vaishnav 及贡献者。larp 补丁里的环境光替代方案和网格着色器尺寸计算移植自 VIne；VIne 的环境光部分又源自 **Belobug** 的分支和 **avatarmanz** 的屏幕空间估算。
+- **Virtual**，作者 Daniel Özdek。
+- **ReVIctory**（staticman256）、**Victory-xmem** 和 **CNF-Larp**：从上游 larp 移植的改动里，有一部分源自它们。
+- **[Darner](https://github.com/tyr0nsur/Darner)** 和 **XCL**：larp 使用或参考了它们。
+- **[Wine](https://www.winehq.org)**、公开 CrossOver 源码的 **CodeWeavers**、提供 `winemetal` 的 **[DXMT](https://github.com/3Shain/dxmt)**、**[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)**，以及苹果的 Game Porting Toolkit。它们都在本地下载或构建，不包含在本仓库中。
+
+## 许可证
+
+- 启动器以外的全部内容，包括补丁：**GPL-3.0-or-later**，见 [LICENSE](LICENSE)。对 VIne 的补丁沿用 VIne 的 GPL-3.0 许可证，其中对 Wine 的修改沿用 Wine 的 LGPL-2.1-or-later。
+- `launcher/src/`：**LGPL-2.1-or-later**，见 [launcher/src/LICENSE](launcher/src/LICENSE)。

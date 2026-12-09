@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:10:11 +0800
+Subject: [PATCH 2/9] victory-d3d12: skip layout-only enhanced barriers and
+ preserve blit encoder merging
+
+---
+ crates/victory-d3d12/src/stubs.rs             | 188 ++++++++++++++----
+ .../victory-d3d12/tests/enhanced_barriers.rs  |  38 +++-
+ tools/macos/build-crossover-wine.sh           |  16 +-
+ 3 files changed, 200 insertions(+), 42 deletions(-)
+
+diff --git a/crates/victory-d3d12/src/stubs.rs b/crates/victory-d3d12/src/stubs.rs
+index b9a1c8aacd71f77d66fa77ce855bb52e733aab79..6671cb35f73151132e438da867eb0f1194475630 100644
+--- a/crates/victory-d3d12/src/stubs.rs
++++ b/crates/victory-d3d12/src/stubs.rs
+@@ -2240,54 +2240,79 @@ impl ID3D12GraphicsCommandList6_Impl for List_Impl {
+     }
+ }
+ 
+-impl ID3D12GraphicsCommandList7_Impl for List_Impl {
+-    fn Barrier(&self, numbarriergroups: u32, pbarriergroups: *const D3D12_BARRIER_GROUP) {
+-        if numbarriergroups == 0 || pbarriergroups.is_null() {
+-            return;
++/// Classifies a `ID3D12GraphicsCommandList7::Barrier` batch for Metal.
++///
++/// Metal has no D3D12 texture layouts, so entries with `SyncBefore == NONE` or
++/// `SyncAfter == NONE` (pure layout transitions) require no encoder barrier.
++/// Returns `None` when no entry synchronizes work, or `Some(aliasing)` when a
++/// barrier is needed (`aliasing` is set only for explicit `DISCARD` barriers,
++/// not ordinary `LayoutBefore == UNDEFINED` transitions, so blit encoder
++/// merging stays intact).
++fn classify_enhanced_barriers(groups: &[D3D12_BARRIER_GROUP]) -> Option<bool> {
++    let synchronizes = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC| {
++        before != D3D12_BARRIER_SYNC_NONE && after != D3D12_BARRIER_SYNC_NONE
++    };
++    let mut any = false;
++    let mut aliasing = false;
++    for g in groups {
++        let n = g.NumBarriers as usize;
++        if n == 0 {
++            continue;
+         }
+-        // SAFETY: caller passes `numbarriergroups` valid `D3D12_BARRIER_GROUP` structs.
+-        let groups = unsafe { std::slice::from_raw_parts(pbarriergroups, numbarriergroups as usize) };
+-        let mut any = false;
+-        let mut aliasing = false;
+-        for g in groups {
+-            let n = g.NumBarriers as usize;
+-            if n == 0 {
+-                continue;
+-            }
+-            match g.Type {
+-                D3D12_BARRIER_TYPE_GLOBAL => {
+-                    // SAFETY: union variant matches `D3D12_BARRIER_TYPE_GLOBAL`.
+-                    let ptr = unsafe { g.Anonymous.pGlobalBarriers };
+-                    if !ptr.is_null() {
++        match g.Type {
++            D3D12_BARRIER_TYPE_GLOBAL => {
++                // SAFETY: union variant matches `D3D12_BARRIER_TYPE_GLOBAL`.
++                let ptr = unsafe { g.Anonymous.pGlobalBarriers };
++                if !ptr.is_null() {
++                    // SAFETY: caller passes `n` global barriers.
++                    let globals = unsafe { std::slice::from_raw_parts(ptr, n) };
++                    if globals.iter().any(|b| synchronizes(b.SyncBefore, b.SyncAfter)) {
+                         any = true;
+                     }
+                 }
+-                D3D12_BARRIER_TYPE_BUFFER => {
+-                    // SAFETY: union variant matches `D3D12_BARRIER_TYPE_BUFFER`.
+-                    let ptr = unsafe { g.Anonymous.pBufferBarriers };
+-                    if !ptr.is_null() {
++            }
++            D3D12_BARRIER_TYPE_BUFFER => {
++                // SAFETY: union variant matches `D3D12_BARRIER_TYPE_BUFFER`.
++                let ptr = unsafe { g.Anonymous.pBufferBarriers };
++                if !ptr.is_null() {
++                    // SAFETY: caller passes `n` buffer barriers.
++                    let bufs = unsafe { std::slice::from_raw_parts(ptr, n) };
++                    if bufs.iter().any(|b| synchronizes(b.SyncBefore, b.SyncAfter)) {
+                         any = true;
+                     }
+                 }
+-                D3D12_BARRIER_TYPE_TEXTURE => {
+-                    // SAFETY: union variant matches `D3D12_BARRIER_TYPE_TEXTURE`.
+-                    let ptr = unsafe { g.Anonymous.pTextureBarriers };
+-                    if !ptr.is_null() {
+-                        // SAFETY: caller passes `n` texture barriers.
+-                        let texs = unsafe { std::slice::from_raw_parts(ptr, n) };
++            }
++            D3D12_BARRIER_TYPE_TEXTURE => {
++                // SAFETY: union variant matches `D3D12_BARRIER_TYPE_TEXTURE`.
++                let ptr = unsafe { g.Anonymous.pTextureBarriers };
++                if !ptr.is_null() {
++                    // SAFETY: caller passes `n` texture barriers.
++                    let texs = unsafe { std::slice::from_raw_parts(ptr, n) };
++                    for b in texs {
++                        if !synchronizes(b.SyncBefore, b.SyncAfter) {
++                            continue;
++                        }
+                         any = true;
+-                        if texs.iter().any(|b| {
+-                            (b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0) != 0
+-                                || b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED
+-                        }) {
++                        if (b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0) != 0 {
+                             aliasing = true;
+                         }
+                     }
+                 }
+-                _ => {}
+             }
++            _ => {}
+         }
+-        if any {
++    }
++    any.then_some(aliasing)
++}
++
++impl ID3D12GraphicsCommandList7_Impl for List_Impl {
++    fn Barrier(&self, numbarriergroups: u32, pbarriergroups: *const D3D12_BARRIER_GROUP) {
++        if numbarriergroups == 0 || pbarriergroups.is_null() {
++            return;
++        }
++        // SAFETY: caller passes `numbarriergroups` valid `D3D12_BARRIER_GROUP` structs.
++        let groups = unsafe { std::slice::from_raw_parts(pbarriergroups, numbarriergroups as usize) };
++        if let Some(aliasing) = classify_enhanced_barriers(groups) {
+             self.push(Cmd::Barrier { aliasing });
+         }
+     }
+@@ -2586,3 +2611,98 @@ impl ID3D12PipelineState_Impl for Pipeline_Impl {
+         Err(E_NOTIMPL.into())
+     }
+ }
++
++#[cfg(test)]
++mod barrier_tests {
++    use super::*;
++
++    #[test]
++    fn enhanced_barrier_classification_skips_layout_only_and_keeps_blit_merge() {
++        // Pure layout transition (SyncBefore = NONE) must emit no Metal barrier.
++        let layout_only = D3D12_TEXTURE_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_NONE,
++            SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
++            AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
++            AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
++            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
++            LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
++            Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
++            ..Default::default()
++        };
++        let g_layout = [D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_TEXTURE,
++            NumBarriers: 1,
++            Anonymous: D3D12_BARRIER_GROUP_0 {
++                pTextureBarriers: &layout_only,
++            },
++        }];
++        assert_eq!(classify_enhanced_barriers(&g_layout), None);
++
++        // Syncing texture barrier from UNDEFINED without DISCARD is non-aliasing.
++        let non_discard = D3D12_TEXTURE_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_ALL,
++            SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
++            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
++            LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
++            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
++            ..Default::default()
++        };
++        let g_non_discard = [D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_TEXTURE,
++            NumBarriers: 1,
++            Anonymous: D3D12_BARRIER_GROUP_0 {
++                pTextureBarriers: &non_discard,
++            },
++        }];
++        assert_eq!(classify_enhanced_barriers(&g_non_discard), Some(false));
++
++        // Syncing texture barrier WITH DISCARD sets aliasing = true.
++        let discard = D3D12_TEXTURE_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_ALL,
++            SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
++            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
++            LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
++            Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
++            ..Default::default()
++        };
++        let g_discard = [D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_TEXTURE,
++            NumBarriers: 1,
++            Anonymous: D3D12_BARRIER_GROUP_0 {
++                pTextureBarriers: &discard,
++            },
++        }];
++        assert_eq!(classify_enhanced_barriers(&g_discard), Some(true));
++
++        // Global barrier with SyncAfter = NONE is a no-op on Metal.
++        let global_noop = D3D12_GLOBAL_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_COPY,
++            SyncAfter: D3D12_BARRIER_SYNC_NONE,
++            ..Default::default()
++        };
++        let g_noop = [D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_GLOBAL,
++            NumBarriers: 1,
++            Anonymous: D3D12_BARRIER_GROUP_0 {
++                pGlobalBarriers: &global_noop,
++            },
++        }];
++        assert_eq!(classify_enhanced_barriers(&g_noop), None);
++
++        // Global COPY->COPY barrier (larp copy-queue ordering) emits non-aliasing barrier.
++        let global_copy = D3D12_GLOBAL_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_COPY,
++            SyncAfter: D3D12_BARRIER_SYNC_COPY,
++            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
++            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
++        };
++        let g_copy = [D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_GLOBAL,
++            NumBarriers: 1,
++            Anonymous: D3D12_BARRIER_GROUP_0 {
++                pGlobalBarriers: &global_copy,
++            },
++        }];
++        assert_eq!(classify_enhanced_barriers(&g_copy), Some(false));
++    }
++}
+diff --git a/crates/victory-d3d12/tests/enhanced_barriers.rs b/crates/victory-d3d12/tests/enhanced_barriers.rs
+index f51224fc0cf8d4cd27102c9a56d8dab65f9647d2..d6095d3baf6693d515d00b62d644320698e08ba9 100644
+--- a/crates/victory-d3d12/tests/enhanced_barriers.rs
++++ b/crates/victory-d3d12/tests/enhanced_barriers.rs
+@@ -145,7 +145,28 @@ fn device10_commandlist7_and_enhanced_barriers_work() {
+         let placed = placed.unwrap();
+         assert_ne!(placed.GetGPUVirtualAddress(), 0);
+ 
+-        // Record global + texture enhanced barriers.
++        // Record layout-only (SyncBefore = NONE) + syncing global/texture enhanced barriers
++        // and execute on a real Metal queue to verify end-to-end submission.
++        let layout_only = D3D12_TEXTURE_BARRIER {
++            SyncBefore: D3D12_BARRIER_SYNC_NONE,
++            SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
++            AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
++            AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
++            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
++            LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
++            pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
++            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE::default(),
++            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
++        };
++        let layout_group = [D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_TEXTURE,
++            NumBarriers: 1,
++            Anonymous: D3D12_BARRIER_GROUP_0 {
++                pTextureBarriers: &layout_only,
++            },
++        }];
++        list7.Barrier(&layout_group);
++
+         let global = D3D12_GLOBAL_BARRIER {
+             SyncBefore: D3D12_BARRIER_SYNC_ALL,
+             SyncAfter: D3D12_BARRIER_SYNC_ALL,
+@@ -181,6 +202,21 @@ fn device10_commandlist7_and_enhanced_barriers_work() {
+         ];
+         list7.Barrier(&groups);
+         list.Close().unwrap();
++
++        let queue: ID3D12CommandQueue = device
++            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++                ..Default::default()
++            })
++            .unwrap();
++        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++        let cmd: ID3D12CommandList = list.cast().unwrap();
++        queue.ExecuteCommandLists(&[Some(cmd)]);
++        queue.Signal(&fence, 1).unwrap();
++        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
++        assert_eq!(fence.GetCompletedValue(), 1);
++
++        std::mem::ManuallyDrop::into_inner(layout_only.pResource);
+         std::mem::ManuallyDrop::into_inner(tex_barrier.pResource);
+     }
+ }
+diff --git a/tools/macos/build-crossover-wine.sh b/tools/macos/build-crossover-wine.sh
+index 382cbe36782d38cacea6abe413a57016b4c63e94..86ed3495a52c987bd7ece7d7ba8f36f5e3071dbb 100755
+--- a/tools/macos/build-crossover-wine.sh
++++ b/tools/macos/build-crossover-wine.sh
+@@ -151,13 +151,15 @@ fi
+ # Each patch goes in once: one that already reverses cleanly is in. A patch
+ # is applied only after a dry run shows all of it applies, and one that
+ # neither applies nor reverses stops the build.
+-for p in $PATCHES; do
+-  patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
+-  patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
+-  echo "applying ${p:t}"
+-  patch -d "$SRC" -p1 -f -s < "$p"
+-done
+-print -r -- "$build_stamp" > "$SRC_STAMP"
++if [[ ! -f $SRC_STAMP || "$(< "$SRC_STAMP")" != "$build_stamp" ]]; then
++  for p in $PATCHES; do
++    patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
++    patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
++    echo "applying ${p:t}"
++    patch -d "$SRC" -p1 -f -s < "$p"
++  done
++  print -r -- "$build_stamp" > "$SRC_STAMP"
++fi
+ 
+ cd "$OBJ"
+ # A build configured before SDL2 was in the deps is configured again.

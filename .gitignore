@@ -1,0 +1,27 @@
+# Allow-list: only what is named here can be committed. Game files, saves, logs,
+# launcher/config.json, SDKs, builds and upstream checkouts all stay out.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/README.zh-CN.md
+!/LICENSE
+!/env.sh
+!/setup-sources.sh
+!/build-engine.sh
+!/build-wine.sh
+!/run-larp-metal.sh
+!/bench-m6.sh
+!/bench-report.json
+!/bench-report.md
+!/docs/
+!/patches/
+!/toolchains/
+/toolchains/*
+!/toolchains/gnullvm-cc.sh
+!/toolchains/gnullvm-cxx.sh
+!/launcher/
+/launcher/*
+!/launcher/src/
+/launcher/src/.build/
+.DS_Store

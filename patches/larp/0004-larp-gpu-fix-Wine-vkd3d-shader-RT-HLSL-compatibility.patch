@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 09:47:30 +0800
+Subject: [PATCH 04/11] larp-gpu: fix Wine vkd3d-shader RT HLSL compatibility,
+ treat LARP_AMBIENT=auto as unset, and hook VictoryRtEvict
+
+- Rewrite COPY (ByteAddressBuffer src + RWByteAddressBuffer dst) and INSTANCES (RWStructuredBuffer<uint> misses) helper shaders to avoid RWByteAddressBuffer.Load*/InterlockedAdd unsupported by Wine's d3dcompiler_47.dll, verified by all_five_rt_helper_hlsl_shaders_compile.
+- Treat LARP_AMBIENT=auto as unset in ambient::explicit_mode() so sky-dome fallback automatically disables when host DXR Tier 1.1 hardware RT is active.
+- Call optional d3d12.dll VictoryRtEvict export synchronously when BVH arena slots or prebuilt BLAS leases end (before address reuse) to reclaim ~64% of live Metal AS VRAM.
+---
+ crates/larp-gpu/src/ambient.rs | 11 +++-
+ crates/larp-gpu/src/rt.rs      | 96 +++++++++++++++++++++++++++++++---
+ 2 files changed, 98 insertions(+), 9 deletions(-)
+
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index 042f7944f35ba564fd9c55c7261c772f43b293f9..bbab7468bf94db5a71720b0ffabb91d6828be404 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -40,10 +40,17 @@ pub(crate) fn env_var(suffix: &str) -> Option<String> {
+         .or_else(|| std::env::var(format!("VICTORY_{suffix}")).ok())
+ }
+ 
+-/// Explicit `LARP_AMBIENT` / `VICTORY_AMBIENT` value, if set.
++/// Explicit `LARP_AMBIENT` / `VICTORY_AMBIENT` value, if set (treating `"auto"`
++/// and empty strings as unset so auto-mode follows hardware DXR 1.1 support).
+ pub(crate) fn explicit_mode() -> Option<&'static str> {
+     static MODE: OnceLock<Option<String>> = OnceLock::new();
+-    MODE.get_or_init(|| env_var("AMBIENT")).as_deref()
++    MODE.get_or_init(|| {
++        env_var("AMBIENT").filter(|v| {
++            let t = v.trim();
++            !t.is_empty() && !t.eq_ignore_ascii_case("auto")
++        })
++    })
++    .as_deref()
+ }
+ 
+ /// Whether the stand-in is on: explicitly enabled via `LARP_AMBIENT` /
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 9a19f77331aded4a9c38ac806e3f24fe0d3c6dac..b991fcfa578f7d72299e522b755c1a5b6960823a 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -815,6 +815,33 @@ impl Refusal {
+ 
+ // ---- the map ----
+ 
++/// Optional `victory-d3d12` export (`VictoryRtEvict`) that reclaims the host
++/// `MTLAccelerationStructure` VRAM when an arena BVH slot or prebuilt BLAS lease
++/// is freed. No-op on native Windows D3D12.
++fn victory_rt_evict(gpu_va: u64) {
++    if gpu_va == 0 {
++        return;
++    }
++    type EvictFn = unsafe extern "system" fn(u64);
++    static FN: OnceLock<Option<EvictFn>> = OnceLock::new();
++    let f = *FN.get_or_init(|| {
++        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
++        // SAFETY: querying an already-loaded d3d12.dll export by NUL-terminated name.
++        unsafe {
++            let h = GetModuleHandleA(s!("d3d12.dll")).ok()?;
++            let p = GetProcAddress(h, s!("VictoryRtEvict"))?;
++            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, EvictFn>(p))
++        }
++    });
++    if let Some(evict) = f {
++        // SAFETY: `VictoryRtEvict` removes the entry synchronously before the
++        // address returns to any free list (preventing ABA reuse races) and
++        // defers the Metal release via `residency::release` until in-flight GPU
++        // work completes.
++        unsafe { evict(gpu_va) };
++    }
++}
++
+ /// The layer's record of a host structure, by its name in [`MAP`].
+ struct Structure {
+     /// The buffer it lies in: the [`Block`] of the title's structure memory its name lies in, or
+@@ -1166,6 +1193,11 @@ fn ended(at: u64, gone: Option<Structure>) {
+         with(&MADE, |m| m.remove(&at));
+         with(&TOPS, |m| m.remove(&at));
+     }
++    if let Some(s) = &gone
++        && s.lease.is_none()
++    {
++        victory_rt_evict(s.gpu);
++    }
+     drop(gone);
+ }
+ 
+@@ -1364,6 +1396,7 @@ impl Lease {
+ 
+ impl Drop for Lease {
+     fn drop(&mut self) {
++        victory_rt_evict(self.gpu);
+         let emptied = {
+             let mut s = slabs();
+             s.leases -= 1;
+@@ -2327,7 +2360,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+             unsafe {
+                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
+                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
++                l.list.SetComputeRootShaderResourceView(1, copies.gpu);
++                l.list.SetComputeRootUnorderedAccessView(2, copies.gpu);
+                 l.list.Dispatch(groups, 1, 1);
+             }
+             l.hold(Box::new([f.clone(), r.clone()]));
+@@ -3708,7 +3742,7 @@ const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+ /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
+ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+ const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
+-const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
++const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+ 
+ /// One of our passes, `source` compiled for a root signature of `shape`.
+ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+@@ -3870,7 +3904,7 @@ cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+ ByteAddressBuffer src : register(t0);
+ ByteAddressBuffer table : register(t1);
+ RWByteAddressBuffer outb : register(u0);
+-RWByteAddressBuffer misses : register(u1);
++RWStructuredBuffer<uint> misses : register(u1);
+ ByteAddressBuffer copies : register(t2);
+ RWByteAddressBuffer arrayb : register(u2);
+ bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+@@ -3906,7 +3940,7 @@ void main(uint3 id : SV_DispatchThreadID) {
+             d3.x &= 0x00FFFFFFu;
+             d3.zw = uint2(0u, 0u);
+             uint was;
+-            misses.InterlockedAdd(0, 1u, was);
++            InterlockedAdd(misses[0], 1u, was);
+         }
+     }
+     outb.Store4(64u * i, d0);
+@@ -4003,14 +4037,17 @@ void main(uint3 id : SV_DispatchThreadID) {
+ ";
+ 
+ /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
+-/// `dest` of u0, the threads stepping by `threads`.
++/// `dest`, reading via `ByteAddressBuffer` (t0) and writing via `RWByteAddressBuffer` (u0)
++/// for compatibility with Wine's vkd3d-shader `d3dcompiler_47.dll` (which lacks
++/// `RWByteAddressBuffer.Load*`).
+ const COPY: &str = r"
+ cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
+-RWByteAddressBuffer pool : register(u0);
++ByteAddressBuffer src_pool : register(t0);
++RWByteAddressBuffer dst_pool : register(u0);
+ [numthreads(64, 1, 1)]
+ void main(uint3 id : SV_DispatchThreadID) {
+     for (uint q = id.x; q < quads; q += threads) {
+-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
++        dst_pool.Store4(dest + 16u * q, src_pool.Load4(source + 16u * q));
+     }
+ }
+ ";
+@@ -5085,6 +5122,51 @@ mod live_parts_tests {
+         assert_eq!(ranges, [30, 40]);
+     }
+ 
++    #[test]
++    fn all_five_rt_helper_hlsl_shaders_compile() {
++        use super::{COPY, D3DCompile, DECODE, ID3DBlob, INSTANCES, PCSTR, POSITIONS, TRIANGLES, s};
++
++        for (name, src) in [
++            ("DECODE", DECODE),
++            ("POSITIONS", POSITIONS),
++            ("TRIANGLES", TRIANGLES),
++            ("COPY", COPY),
++            ("INSTANCES", INSTANCES),
++        ] {
++            let mut code: Option<ID3DBlob> = None;
++            let mut errors: Option<ID3DBlob> = None;
++            // SAFETY: static HLSL source and NUL-terminated strings.
++            let res = unsafe {
++                D3DCompile(
++                    src.as_ptr().cast(),
++                    src.len(),
++                    PCSTR::null(),
++                    None,
++                    None,
++                    s!("main"),
++                    s!("cs_5_1"),
++                    0,
++                    0,
++                    &mut code,
++                    Some(&mut errors),
++                )
++            };
++            if let Err(e) = res {
++                let msg = errors
++                    .map(|b| unsafe {
++                        String::from_utf8_lossy(std::slice::from_raw_parts(
++                            b.GetBufferPointer().cast::<u8>(),
++                            b.GetBufferSize(),
++                        ))
++                        .into_owned()
++                    })
++                    .unwrap_or_default();
++                panic!("{name} failed to compile: {e}: {msg}");
++            }
++            assert!(code.is_some(), "{name} produced no bytecode");
++        }
++    }
++
+     #[test]
+     fn triangles_shader_hoists_transform_loads_and_compiles() {
+         use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};

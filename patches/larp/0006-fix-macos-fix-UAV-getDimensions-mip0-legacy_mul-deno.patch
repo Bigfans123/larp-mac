@@ -1,0 +1,780 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:22:28 +0800
+Subject: [PATCH 06/11] fix(macos): fix UAV getDimensions mip0, legacy_mul
+ denormals, and MetalFX 2x FG UI/title compositing
+
+- Pass explicit mip level 0 for UAV getDimensions on VIne/Metal (host_uav_size_level, folded into shader cache key) because Apple metal_shaderconverter returns 0x0 for undef mip, fixing 16x16 sun-shadow silhouette staircase blocks.
+- Treat 32-bit denormals as zero in legacy_mul (|x| < f32::MIN_POSITIVE) to match console FTZ semantics on non-FTZ hosts like Apple M6, preventing denormal * Inf = Inf blue/purple skin speckles in scattering passes.
+- Enable hudless capture and mvfg::interface UI restoration for MetalFX/MVFG, replay pre-title 10-bit scene before output transform for crisp cinematic titles, and default MetalFX MV space to render coordinates.
+- Add regression tests in larp-shader/src/emit/buffer_tests.rs.
+---
+ crates/larp-gpu/src/dlssfg.rs               |  26 ++--
+ crates/larp-gpu/src/draw.rs                 |  75 +++++++++++-
+ crates/larp-gpu/src/host.rs                 |   1 +
+ crates/larp-gpu/src/hudless.rs              |  50 ++++++--
+ crates/larp-gpu/src/metalfx.rs              |  33 ++++--
+ crates/larp-gpu/src/mvfg.rs                 |  20 +++-
+ crates/larp-gpu/src/shader_cache.rs         |   2 +
+ crates/larp-shader/src/emit/buffer_tests.rs | 125 +++++++++++++++++++-
+ crates/larp-shader/src/emit/lower.rs        |  54 +++++++--
+ crates/larp-shader/src/emit/mod.rs          |   2 +-
+ 10 files changed, 338 insertions(+), 50 deletions(-)
+
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 6c66a69996c368562354169f9e972cfccfcee75a..11b23e9453f93f68425479b4d7196f328c916706 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -2143,9 +2143,8 @@ pub(crate) fn present(
+     let frame_seconds = p.step.as_secs_f32();
+     let frame_ms = frame_seconds * 1000.0;
+     let mut interpolated = true;
+-    // The colour without the interface is only wanted where the interface is no
+-    // plane of the present ([`crate::hudless`]).
+-    let hudless = if over.is_empty() { hudless } else { None };
++    // A cinematic title can be in the scene while a separate plane holds subtitles.
++    let hudless = hudless.filter(|_| over.is_empty() || matches!(generator, Generator::MetalFx | Generator::Mvfg));
+     let mut extra_retire: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+     let ran = p.run(host, |list| {
+         if feature.is_none() {
+@@ -2219,12 +2218,10 @@ pub(crate) fn present(
+                         // interface its configuration names, and moves all it is
+                         // given: it is given that picture, and the interface is
+                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
+-                        let bare = hudless.as_ref().filter(|h| {
+-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
+-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+-                            }
+-                        });
++                        let bare = crate::mvfg::compositable(
++                            hudless.as_ref().filter(|_| context.library() == crate::ffx::Library::Ditto),
++                            &pictures.kept,
++                        );
+                         let [right, up, forward, position] = view.axes();
+                         let frame = crate::fsrfg::Frame {
+                             swap_chain,
+@@ -2259,10 +2256,12 @@ pub(crate) fn present(
+                         }
+                     }
+                     Of::Mvfg(context) => {
++                        let bare = crate::mvfg::compositable(hudless.as_ref(), &pictures.kept);
+                         let frame = crate::mvfg::Frame {
+                             depth: &inputs.copies.depth,
+                             vectors: &inputs.copies.vectors,
+-                            picture: &pictures.kept,
++                            picture: bare.unwrap_or(&pictures.kept),
++                            hudless: bare.is_some(),
+                             outputs: &pictures.generated,
+                             size,
+                             format,
+@@ -2272,7 +2271,12 @@ pub(crate) fn present(
+                             depth_inverted: inputs.depth_inverted,
+                             reset,
+                         };
+-                        failure = context.generate(list, &frame).err();
++                        failure = context.generate(list, &frame).and_then(|()| {
++                            if let Some(bare) = bare {
++                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)?;
++                            }
++                            Ok(())
++                        }).err();
+                     }
+                     Of::MetalFx(context) => {
+                         let frame = crate::metalfx::FrameInterpInput {
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index cf57f3116672564b054b7ac1ce0facf1d6dc77a2..73efced6b11d6fe864a1e024e236f1c95fa68b39 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -363,6 +363,11 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
+ #[derive(Default)]
+ pub(crate) struct State {
+     hud_radar_group: u8,
++    /// The scene before the cinematic title, keyed by the input texture of the
++    /// next output transform on this list.
++    cinematic_scene: Option<(usize, ID3D12Resource)>,
++    /// Slot zero of the transform's pixel-stage scene table during its replay.
++    cinematic_srv: Option<u32>,
+     pipeline: usize,
+     /// View heap, sampler heap.
+     heaps: [usize; 2],
+@@ -2108,6 +2113,8 @@ impl State {
+         use crate::host::Reuse;
+         let State {
+             hud_radar_group,
++            cinematic_scene,
++            cinematic_srv,
+             pipeline,
+             heaps,
+             graphics,
+@@ -2167,6 +2174,8 @@ impl State {
+             crate::descriptor::release_dynamic(heap, first, n);
+         }
+         *hud_radar_group = 0;
++        *cinematic_scene = None;
++        *cinematic_srv = None;
+         *pipeline = 0;
+         *heaps = [0; 2];
+         graphics.reuse();
+@@ -5246,7 +5255,8 @@ impl State {
+                 })
+                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+                 .collect();
+-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
++            let scene = self.cinematic_srv.filter(|_| slot == 1 && t.host.stage == larp_shader::HwStage::Ps);
++            if scene.is_none() && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
+             } else {
+                 if reach > built.count {
+@@ -5290,6 +5300,9 @@ impl State {
+                         *w = word;
+                     }
+                 }
++                if let Some(scene) = scene {
++                    *words.get_mut(start)? = scene;
++                }
+                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+             }
+             // Diagnostics: the constant views in the heap view this stage
+@@ -6276,7 +6289,7 @@ impl State {
+     /// `triangle`: one triangle, one instance (the composite's shape).
+     /// Only copies and barriers are recorded; the target is moved back to
+     /// a render target by the draw's own preparation.
+-    fn before_shown_target(&self, list: &HostList, triangle: bool) {
++    fn before_shown_target(&mut self, list: &HostList, triangle: bool) {
+         if self.depth != 0 {
+             return;
+         }
+@@ -6289,9 +6302,61 @@ impl State {
+         if p.compute || p.mesh {
+             return;
+         }
++        if triangle && p.stages.iter().any(|s| s.shader.hash == "c3878e7eee5ae6e5")
++            && matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::MetalFx | crate::dlssfg::Generator::Mvfg))
++        {
++            self.cinematic_scene = crate::hudless::cinematic_scene(list, target as This).map(|scene| (target, scene));
++        }
+         crate::hudless::before_target_draw(list, target as This, p, triangle);
+     }
+ 
++    /// Replay the final color transform into a private render target using the
++    /// pre-title scene. The regular draw then uses the title's original bindings.
++    fn cinematic_transform(&mut self, list: &HostList, first: u32, first_instance: u32) -> Option<()> {
++        let (source, _) = self.cinematic_scene.as_ref()?;
++        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
++        if self.depth != 0 || self.targets.len() != 1 || !p.stages.iter().any(|s| s.shader.hash == "b30b0ce52e51bc0c") {
++            return None;
++        }
++        let Root::Table(table) = self.graphics.get(1)? else { return None };
++        let View::Shader(bound, _) = crate::descriptor::view(*table)? else { return None };
++        if bound != *source {
++            return None;
++        }
++        if !self.prepare(list, false) {
++            return None;
++        }
++        let (_, scene) = self.cinematic_scene.take()?;
++        let host = crate::host::host()?;
++        let shown = crate::resource::host_copy_made(self.targets[0] as This)?;
++        let heap_key = self.heaps[0];
++        if heap_key == 0 || list.hudless() != 0 {
++            return None;
++        }
++        let heap = crate::descriptor::heap(heap_key as This).host()?;
++        let slot = self.single(heap_key, heap)?;
++        // SAFETY: this list owns the descriptor slot and keeps both private textures.
++        unsafe {
++            host.device.CreateShaderResourceView(&scene, None, heap.cpu(slot));
++            let mut desc = shown.texture.GetDesc();
++            desc.Format = crate::host::swap_format(desc.Format)?;
++            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++            desc.Alignment = 0;
++            let output = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_RENDER_TARGET)?;
++            self.cinematic_srv = Some(slot);
++            let prepared = self.bind(list, p, false);
++            self.cinematic_srv = None;
++            if prepared {
++                let rtv = host.rtv(0, Some(&output), self.target_views.first()?.desc().as_ref());
++                list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
++                list.list.DrawInstanced(3, 1, first, first_instance);
++                self.targets_viewed(list);
++                crate::hudless::cinematic_output(list, &shown.texture, output);
++            }
++        }
++        Some(())
++    }
++
+     pub(crate) fn draw(
+         &mut self,
+         list: &HostList,
+@@ -6306,7 +6371,11 @@ impl State {
+         #[cfg(feature = "diagnostics")]
+         self.trace("draw", vertices, first);
+         if crate::hudless::wanted() {
+-            self.before_shown_target(list, vertices == 3 && instances == 1);
++            let triangle = vertices == 3 && instances == 1;
++            self.before_shown_target(list, triangle);
++            if triangle && self.cinematic_scene.is_some() {
++                self.cinematic_transform(list, first, first_instance);
++            }
+         }
+         let ready = self.prepare(list, false);
+         // A pipeline with the rectangle geometry stage draws the title's
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 012da9a3c746542fdcf408fa8e57ea5ccb905508..108714636fcc9ab42212e8c366f73b4b7e0b1208 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2221,6 +2221,7 @@ fn create() -> windows::core::Result<Host> {
+             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
+             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+         }
++        larp_shader::emit::set_host_uav_size_level(crate::metalfx::host_is_metal());
+         let messages = debug
+             .then(|| device.cast::<ID3D12InfoQueue>().ok())
+             .flatten();
+diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
+index 60e2ca29c281b4463e66e723c9c334c0018b88fa..3014b16c6c0faedb642d50cea49f9e6950f6f7c4 100644
+--- a/crates/larp-gpu/src/hudless.rs
++++ b/crates/larp-gpu/src/hudless.rs
+@@ -25,6 +25,7 @@ use windows::Win32::Graphics::Direct3D12::{
+     ID3D12Resource,
+ };
+ use windows::core::Interface;
++use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+ 
+ use crate::host::HostList;
+ use crate::object::This;
+@@ -56,7 +57,6 @@ pub(crate) fn wanted() -> bool {
+         }
+     }
+     !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+-        && (crate::dlssfg::running() != Some(crate::dlssfg::Generator::MetalFx) || crate::metalfx::native_interp_ui())
+ }
+ 
+ /// The host textures of the last presents (their addresses): the textures
+@@ -184,12 +184,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
+     // The host copy outlives the title's release of its resource until the
+     // list has run.
+     list.hold(Box::new(host_texture));
+-    let mut pending = lock(&HUD_PENDING);
+-    pending.retain(|c| id.saturating_sub(c.id) < 16);
+-    pending.push(Copied { id, target: shown, texture: copy });
+-    drop(pending);
+-    list.mark_hudless(id);
+-    HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
++    register(list, id, shown, copy);
+     static ONCE: AtomicBool = AtomicBool::new(false);
+     if !ONCE.swap(true, Ordering::Relaxed) {
+         // SAFETY: a live texture.
+@@ -206,6 +201,47 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
+     }
+ }
+ 
++fn register(list: &HostList, id: u64, shown: usize, texture: ID3D12Resource) {
++    let mut pending = lock(&HUD_PENDING);
++    pending.retain(|c| id.saturating_sub(c.id) < 16);
++    pending.push(Copied { id, target: shown, texture });
++    list.mark_hudless(id);
++    HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
++}
++
++/// The cinematic title is drawn into the 10-bit scene before a separate output
++/// transform. Keep the scene in this command list until the transform consumes it.
++pub(crate) fn cinematic_scene(list: &HostList, target: This) -> Option<ID3D12Resource> {
++    let host = crate::resource::host_copy_made(target)?;
++    let layout = list.layout_now(&host)?;
++    // SAFETY: the source and destination have identical texture descriptions.
++    unsafe {
++        let mut desc = host.texture.GetDesc();
++        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
++        desc.Alignment = 0;
++        let scene = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST)?;
++        let [to, back] = crate::barriers::around(&host.texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
++        crate::barriers::record_textures(&list.list, &[to]);
++        list.list.CopyResource(&scene, &host.texture);
++        crate::barriers::record_textures(&list.list, &[back]);
++        list.list.ResourceBarrier(&[crate::host::transition(&scene, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
++        list.keep(&scene);
++        Some(scene)
++    }
++}
++
++/// Publish the replayed output transform through the same submission/present
++/// tracking as the interface composite drawn directly onto a presented texture.
++pub(crate) fn cinematic_output(list: &HostList, target: &ID3D12Resource, output: ID3D12Resource) {
++    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
++    // SAFETY: output is the replay's render target on this open list.
++    unsafe { list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]) };
++    list.keep(&output);
++    register(list, id, target.as_raw() as usize, output);
++    static FIRST: std::sync::Once = std::sync::Once::new();
++    FIRST.call_once(|| tracing::info!("frame generation: captured the scene before the cinematic title and output transform"));
++}
++
+ /// One of the four textures the colour without the interface is copied to
+ /// (the first of them, from `id` on, that no pending or submitted copy
+ /// still names), made like `target` in the swap chain's format; `None` if
+diff --git a/crates/larp-gpu/src/metalfx.rs b/crates/larp-gpu/src/metalfx.rs
+index 95700c2b9681f9064f904e911bf69602b45d4327..98c10ba40df435b1b3eb1695d4d9808714734393 100644
+--- a/crates/larp-gpu/src/metalfx.rs
++++ b/crates/larp-gpu/src/metalfx.rs
+@@ -376,6 +376,11 @@ struct D3d12Exports {
+     present_pace: Option<PresentPaceFn>,
+ }
+ 
++/// Whether the loaded `d3d12.dll` is VIne's own, on Metal.
++pub(crate) fn host_is_metal() -> bool {
++    D3d12Exports::resolve().is_ok()
++}
++
+ // SAFETY: plain function pointers into the loaded `d3d12.dll` image.
+ unsafe impl Send for D3d12Exports {}
+ // SAFETY: as above.
+@@ -1025,7 +1030,7 @@ fn configured_jitter_sign() -> [f32; 2] {
+ }
+ 
+ fn picture_mv_space(value: Option<&str>) -> bool {
+-    !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("render"))
++    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("picture"))
+ }
+ 
+ // Both APIs take the sampling offset in render pixels. The default preserves
+@@ -2015,7 +2020,12 @@ impl FrameInterp {
+         {
+             return Err("MetalFX frame color no longer matches its history texture".into());
+         }
+-        let bare = f.hudless.filter(|_| self.ui_enabled).and_then(|r| {
++        let capture = if self.ui_enabled {
++            f.hudless
++        } else {
++            crate::mvfg::compositable(f.hudless, f.picture)
++        };
++        let bare = capture.and_then(|r| {
+             let mt = self.d3d12.texture(r).ok()?;
+             ((mt.width, mt.height, mt.pixel_format) == (composite.width, composite.height, composite.pixel_format))
+                 .then_some((r, mt))
+@@ -2100,7 +2110,7 @@ impl FrameInterp {
+             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+         )?;
+ 
+-        let ui = if bare.is_some() {
++        let ui = if self.ui_enabled && bare.is_some() {
+             prep_input(5, f.picture, composite, self.usage[4], self.output_size, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)?
+         } else {
+             0
+@@ -2225,6 +2235,12 @@ impl FrameInterp {
+             SCRATCH_COPIES.fetch_add(1, Relaxed);
+         }
+ 
++        if !self.ui_enabled && let Some((scene, _)) = bare {
++            // SAFETY: the caller holds the output through the recorded list.
++            let format = unsafe { f.output.GetDesc().Format };
++            crate::mvfg::interface(list, f.picture, scene, std::slice::from_ref(f.output), self.output_size, format)?;
++        }
++
+         // Update `prev_color` with current `picture` for the next frame.
+         // SAFETY: `picture` and `self.prev_color` are both in `NON_PIXEL_SHADER_RESOURCE`.
+         unsafe {
+@@ -2304,7 +2320,7 @@ mod tests {
+         assert_eq!(sample_jitter(jitter, jitter_sign(Some("flipx"))), [-0.25, -0.125]);
+         assert_eq!(sample_jitter(jitter, jitter_sign(Some("flipy"))), [0.25, 0.125]);
+         assert_eq!(sample_jitter([f32::NAN, 0.5], [1.0, -1.0]), [0.0, -0.5]);
+-        assert!(picture_mv_space(None));
++        assert!(!picture_mv_space(None));
+         assert!(picture_mv_space(Some("picture")));
+         assert!(!picture_mv_space(Some(" RENDER ")));
+         assert!(!opt_in(Some("0")));
+@@ -3085,8 +3101,7 @@ mod metal_hardware_tests {
+ 
+         eprintln!("MetalFX native UI composition available: {}", interp.ui_enabled);
+         let mut retire = Vec::new();
+-        let frames = if interp.ui_enabled { 6 } else { 4 };
+-        for frame in 0..frames {
++        for frame in 0..6 {
+             g.reset();
+             retire.clear();
+             let interpolated = interp
+@@ -3121,10 +3136,8 @@ mod metal_hardware_tests {
+         assert_eq!(rows, h);
+         let ui_at = (48 * pitch + 48 * 8) as usize;
+         let ui_red = f16_bits_to_f32(u16::from_le_bytes(bytes[ui_at..ui_at + 2].try_into().unwrap()));
+-        if interp.ui_enabled {
+-            eprintln!("MetalFX native UI square R={ui_red:.4}");
+-            assert!((0.4..0.7).contains(&ui_red), "UI composite R={ui_red}");
+-        }
++        eprintln!("MetalFX UI square R={ui_red:.4}");
++        assert!((0.4..0.7).contains(&ui_red), "UI composite R={ui_red}");
+         let (nonzero, max_sum) = count_nonzero_rgba16f(&bytes, pitch, w, h);
+         eprintln!("larp M6 frame interp 128x128: nonzero={nonzero}/{}, max_sum={max_sum:.3}", w * h);
+         assert!(nonzero > (w * h / 2) as usize);
+diff --git a/crates/larp-gpu/src/mvfg.rs b/crates/larp-gpu/src/mvfg.rs
+index db30da21754c9c44f611f8cebbf652d8157e8cf8..a238d4c94cc0200f6d34b0d948294f7f300defcc 100644
+--- a/crates/larp-gpu/src/mvfg.rs
++++ b/crates/larp-gpu/src/mvfg.rs
+@@ -115,6 +115,7 @@ pub(crate) struct Frame<'a> {
+     /// The title's picture, in the same state; and the generated ones' textures, in the state of unordered access.
+     /// Each is left as it was.
+     pub picture: &'a ID3D12Resource,
++    pub hudless: bool,
+     pub outputs: &'a [ID3D12Resource],
+     pub size: [u32; 2],
+     pub format: DXGI_FORMAT,
+@@ -256,6 +257,7 @@ struct History {
+     render: [u32; 2],
+     vectors_scale: [f32; 2],
+     valid: bool,
++    hudless: bool,
+ }
+ 
+ /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
+@@ -385,6 +387,7 @@ impl Context {
+                 render: [0, 0],
+                 vectors_scale: [0.0, 0.0],
+                 valid: false,
++                hudless: false,
+             }),
+             memory,
+         })
+@@ -431,7 +434,7 @@ impl Context {
+         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
+             return Err("no copies of the frame before".to_owned());
+         };
+-        let show_b = !history.valid || f.reset;
++        let show_b = !history.valid || f.reset || history.hudless != f.hudless;
+         let mut flags = switches();
+         if f.depth_inverted {
+             flags |= F_DEPTH_INVERTED;
+@@ -584,14 +587,23 @@ impl Context {
+         }
+         history.render = f.render;
+         history.vectors_scale = f.vectors_scale;
++        history.hudless = f.hudless;
+         history.valid = true;
+         Ok(())
+     }
+ }
+ 
+-/// Whether [`interface`] can run: its shader compiled (the first call compiles it).
+-pub(crate) fn interface_ready() -> bool {
+-    crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
++/// Select a compatible capture when the interface pass can restore the overlay.
++pub(crate) fn compositable<'a>(
++    hudless: Option<&'a ID3D12Resource>,
++    picture: &ID3D12Resource,
++) -> Option<&'a ID3D12Resource> {
++    hudless.filter(|h| {
++        // SAFETY: both resources are live.
++        let (a, b) = unsafe { (h.GetDesc(), picture.GetDesc()) };
++        (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
++            && crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
++    })
+ }
+ 
+ /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 97f99ca86f6a2f4b2fca0510134859e477df3f32..df3b96ce3b62a516c5979db9061566131fe9a7c4 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -74,6 +74,8 @@ fn build() -> &'static [u8; 32] {
+         // And whether the host runs waves of 32 (wave64 programs are made
+         // for them then): known once the host is made, as it is now.
+         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
++        // And whether it wants a level in a writable image's size query.
++        hash.update(&[u8::from(larp_shader::emit::host_uav_size_level())]);
+         // So are the switches a translation reads: without them here a
+         // run with a translator switch set is served the translations an
+         // earlier run of the same executable cached with the switch unset.
+diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
+index 2f77ec8abad04373dbe984711c76869d8ea61b76..46d96873c276c9c0c4910f618bd23f6330b7a32a 100644
+--- a/crates/larp-shader/src/emit/buffer_tests.rs
++++ b/crates/larp-shader/src/emit/buffer_tests.rs
+@@ -745,6 +745,53 @@ mod gpu {
+         }
+     }
+ 
++    /// The legacy multiply, alone and in its multiply-adds: a zero or denormal factor gives
++    /// +0 whatever the other is, also where the host keeps denormals. The last cases are a
++    /// value times its own reciprocal: 0 for a denormal, not infinity.
++    #[test]
++    fn a_legacy_multiply_takes_a_denormal_for_zero() {
++        const DENORMAL: u32 = 0x0000_0001;
++        const NEGATIVE_DENORMAL: u32 = 0x807F_FFFF;
++        const INFINITY: u32 = f32::INFINITY.to_bits();
++        const NAN: u32 = 0x7FC0_0000;
++        let f = f32::to_bits;
++        let cases = [
++            (0, INFINITY, 0.0),
++            (f(-0.0), NAN, 0.0),
++            (DENORMAL, INFINITY, 0.0),
++            (INFINITY, NEGATIVE_DENORMAL, 0.0),
++            (NAN, DENORMAL, 0.0),
++            (NEGATIVE_DENORMAL, f(2f32.powi(100)), 0.0),
++            // the least normal is not zero
++            (f(f32::MIN_POSITIVE), f(2.0), f32::MIN_POSITIVE * 2.0),
++            (f(-f32::MIN_POSITIVE), INFINITY, f32::NEG_INFINITY),
++            (f(1.5), f(-4.0), -6.0),
++        ];
++        let vop3 = |op: u32, src2: u16| [0x35 << 26 | op << 16, u32::from(vgpr(1)) | u32::from(vgpr(2)) << 9 | u32::from(src2) << 18];
++        let programs = [
++            ("v_mul_legacy_f32", vop3(0x107, 0).to_vec()),
++            ("v_mad_legacy_f32", vop3(0x140, vgpr(3)).to_vec()),
++            // v_mov_b32 v0, v3; v_mac_legacy_f32 v0, v1, v2
++            ("v_mac_legacy_f32", vec![vop1(0x001, 0, vgpr(3)), 0x06 << 25 | 2 << 9 | u32::from(vgpr(1))]),
++        ];
++        for (name, body) in programs {
++            let shader = build_valu_cs(&body);
++            let inputs = cases.map(|(a, b, _)| [a, b, 0, 0]);
++            let mut want = cases.iter().map(|c| c.2).cycle();
++            run_cases(&shader, &inputs, |backend, [a, b, ..], got| {
++                let want = want.next().unwrap().to_bits();
++                assert_eq!(got, want, "{backend}: {name} of {a:#010x} and {b:#010x} = {got:#010x}, want {want:#010x}");
++            });
++        }
++        // v_rcp_f32 v2, v1; v_mul_legacy_f32 v0, v1, v2
++        let [lo, hi] = vop3(0x107, 0);
++        let shader = build_valu_cs(&[vop1(0x2A, 2, vgpr(1)), lo, hi]);
++        run_cases(&shader, &[[0, 0, 0, 0], [DENORMAL, 0, 0, 0], [f(4.0), 0, 0, 0]], |backend, [a, ..], got| {
++            let want = if a == f(4.0) { f(1.0) } else { 0 };
++            assert_eq!(got, want, "{backend}: {a:#010x} by its reciprocal = {got:#010x}, want {want:#010x}");
++        });
++    }
++
+     /// d16 data through a typed view the program picks from the view heap,
+     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
+     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at
+@@ -1125,17 +1172,22 @@ mod gpu {
+     /// holds the first view's descriptor, then `body` runs. Translated as `emit` does, and
+     /// validated where `dxil.dll` is.
+     fn build_two_view_cs(body: &[u32]) -> HostShader {
++        build_two_view_cs_of(body, 4)
++    }
++
++    /// [`build_two_view_cs`], the second view's descriptor of `second` dwords (8: an image's).
++    fn build_two_view_cs_of(body: &[u32], second: u8) -> HostShader {
+         let mut words = vec![s_mov_b32(5, 0x80)];
+         words.extend_from_slice(&s_load_dwordx4(8, 4));
+         words.extend_from_slice(body);
+         words.push(S_ENDPGM);
+-        let used = |at: u32| UsedResource {
++        let used = |at: u32, dwords| UsedResource {
+             kind: ResourceType::Uav,
+             root: RootType::Table,
+             table_offset_dwords: at,
+             lower_bound: at / 8,
+             stride: 0,
+-            dwords: 4,
++            dwords,
+             user_data: 4,
+             slot: 1,
+         };
+@@ -1147,7 +1199,7 @@ mod gpu {
+                 RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                 RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+             ],
+-            used: vec![used(0), used(8)],
++            used: vec![used(0, 4), used(8, second)],
+             io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+         };
+@@ -1226,6 +1278,11 @@ mod gpu {
+     /// second that of bytes 256..512 (slot 1); the table's list (t252) names them. The buffer's
+     /// 128 dwords after the run.
+     fn run_two_views(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
++        run_two_views_with(host, shader, None)
++    }
++
++    /// [`run_two_views`], the second view that of a writable R32_UINT image of `image`'s size.
++    fn run_two_views_with(host: &Host, shader: &HostShader, image: Option<[u32; 2]>) -> Result<Vec<u32>, String> {
+         let (root, pso) = host.compute_pipeline(shader)?;
+         let device = &host.device;
+         // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
+@@ -1276,6 +1333,30 @@ mod gpu {
+                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k as usize * step };
+                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
+             }
++            let mut texture: Option<ID3D12Resource> = None;
++            if let Some([width, height]) = image {
++                device
++                    .CreateCommittedResource(
++                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                        D3D12_HEAP_FLAG_NONE,
++                        &D3D12_RESOURCE_DESC {
++                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                            Width: u64::from(width),
++                            Height: height,
++                            DepthOrArraySize: 1,
++                            MipLevels: 1,
++                            Format: DXGI_FORMAT_R32_UINT,
++                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                            ..Default::default()
++                        },
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                        None,
++                        &mut texture,
++                    )
++                    .map_err(|e| e.to_string())?;
++                device.CreateUnorderedAccessView(texture.as_ref(), None, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step });
++            }
+             // the table's list: the descriptor at table byte b is the view at the slot in dword b / 32
+             let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+             let mut p = std::ptr::null_mut();
+@@ -1440,6 +1521,44 @@ mod gpu {
+         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+     }
+ 
++    /// `image_get_resinfo` on a writable image gives the image's size where the query names the
++    /// level, as larp has it on Metal ([`lower::set_host_uav_size_level`]). With the undefined
++    /// level DXC writes there (printed), Apple's shader converter gives 0 by 0.
++    #[test]
++    fn a_writable_image_has_its_size() {
++        const SIZE: [u32; 2] = [24, 10];
++        let [load, at] = s_load_dwordx4_at(12, 4, 13);
++        let body = [
++            s_mov_b32(13, 128 + 32),
++            // s_load_dwordx8 s[12:19], s[4:5], s13 (the table's second descriptor)
++            load | 1 << 18,
++            at,
++            // v_mov_b32 v5, 0 (the level); image_get_resinfo v[1:2], v5, s[12:19] dmask:3 dim:2D
++            vop1(0x001, 5, 128),
++            0xF000_0000 | 0x0E << 18 | 3 << 8 | 1 << 3,
++            5 | 1 << 8 | (12 >> 2) << 16,
++            buffer_store_dword(1, 8, 0)[0],
++            buffer_store_dword(1, 8, 0)[1],
++            buffer_store_dword(2, 8, 4)[0],
++            buffer_store_dword(2, 8, 4)[1],
++        ];
++        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++        let host = match device(false) {
++            Ok(host) => host,
++            Err(e) => return eprintln!("no SM 6.6 device ({e}); skipped"),
++        };
++        for level in [false, true] {
++            let was = lower::TEST_HOST_UAV_SIZE_LEVEL.replace(Some(level));
++            let shader = build_two_view_cs_of(&body, 8);
++            lower::TEST_HOST_UAV_SIZE_LEVEL.set(was);
++            let got = run_two_views_with(&host, &shader, Some(SIZE)).expect("the program runs");
++            eprintln!("level named: {level}: {} by {}", got[0], got[1]);
++            if level {
++                assert_eq!(got[..2], SIZE);
++            }
++        }
++    }
++
+     /// MUBUF `buffer_atomic_add` (0x32) or `buffer_atomic_cmpswap` (0x31)
+     /// `vdata, vaddr, s[srsrc:srsrc+3], 0 [idxen]`, returning the memory's
+     /// value with `glc`.
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 68c7b78c2565c65463be8f541bae30db70809500..48edcd6147d37cd9533265115fd625d6e18704c1 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -2122,6 +2122,8 @@ thread_local! {
+     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
+     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
+     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++    /// For tests on this thread: what [`host_uav_size_level`] says, whatever it was told.
++    pub(super) static TEST_HOST_UAV_SIZE_LEVEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+ }
+ 
+ /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
+@@ -2130,6 +2132,28 @@ pub fn set_host_max_wave(lanes: u32) {
+     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+ }
+ 
++/// Whether the host wants a level in a writable image's size query; see
++/// [`set_host_uav_size_level`].
++static HOST_UAV_SIZE_LEVEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// `on`: a writable image's size is asked for at level 0 instead of at the undefined level DXC
++/// writes there. Apple's shader converter (VIne's D3D12 on Metal) answers the undefined level
++/// with a size of 0 by 0, so a program that computes with the size goes wrong: the title's sun
++/// shadows got the edges of the 16x16 tiles their depth ranges are kept in. The view shows one
++/// level, so level 0 is the size meant; other hosts keep DXC's form.
++pub fn set_host_uav_size_level(on: bool) {
++    HOST_UAV_SIZE_LEVEL.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// What [`set_host_uav_size_level`] was told last.
++pub fn host_uav_size_level() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_HOST_UAV_SIZE_LEVEL.get() {
++        return on;
++    }
++    HOST_UAV_SIZE_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
++}
++
+ thread_local! {
+     /// See [`take_needs`].
+     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+@@ -5147,11 +5171,17 @@ impl<'a> Lower<'a> {
+     /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
+     /// and `b` as [`Self::fsrc`] reads them.
+     ///
++    /// A denormal factor counts as zero, as the console reads it (its programs flush
++    /// 32-bit denormals). The test is against the least normal, which holds whether the
++    /// host flushes or not; `x == 0` misses a denormal where the host keeps it, as Apple's
++    /// M6 does, and a denormal times infinity was then infinity (blue speckles on skin, from
++    /// `e070816c3b889df0`).
++    ///
+     /// A source multiplied by itself is the plain product, which gives the same bits for
+-    /// every value: the legacy rule gives +0 where `x == 0` holds (±0, and a denormal
+-    /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
+-    /// square is below half the least denormal, so +0 to nearest whether the host
+-    /// flushes or not); everywhere else the legacy product is the plain one.
++    /// every value: the legacy rule gives +0 for a zero or a denormal, and there `x × x`
++    /// is +0 too (a denormal's square is below half the least denormal, so +0 to nearest
++    /// whether the host flushes or not); everywhere else the legacy product is the plain
++    /// one.
+     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
+         let c = self.cur;
+         if self.same_fsrc(inst, 0, 1) {
+@@ -5159,8 +5189,10 @@ impl<'a> Lower<'a> {
+         }
+         let m = self.s.m.bin(c, Bin::Mul, a, b);
+         let zero = self.s.m.f32(0);
+-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
++        let least = self.s.m.f32(f32::MIN_POSITIVE.to_bits());
++        let (a, b) = (self.unary(6, a), self.unary(6, b));
++        let az = self.s.m.cmp(c, pred::OLT, a, least);
++        let bz = self.s.m.cmp(c, pred::OLT, b, least);
+         let z = self.s.m.bin(c, Bin::Or, az, bz);
+         self.s.m.select(c, z, zero, m)
+     }
+@@ -8529,7 +8561,7 @@ impl<'a> Lower<'a> {
+         let c = self.cur;
+         let i32t = self.s.t.i32;
+         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+-        let mip = if image.is_some() && !uav {
++        let mip = if image.is_some() && (!uav || host_uav_size_level()) {
+             self.s.m.i32(0)
+         } else {
+             self.s.m.undef(i32t)
+@@ -12958,10 +12990,10 @@ impl<'a> Lower<'a> {
+             // in the first address: DXIL's dimensions; a channel DXIL leaves
+             // out reads 1 (UAVs: one level).
+             let h = self.handle(site, src, false, props)?;
+-            let mip = if uav {
+-                self.s.m.undef(self.s.t.i32)
+-            } else {
+-                addr_val(self, 0)?
++            let mip = match uav {
++                true if host_uav_size_level() => self.s.m.i32(0),
++                true => self.s.m.undef(self.s.t.i32),
++                false => addr_val(self, 0)?,
+             };
+             let i32t = self.s.t.i32;
+             let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 5dade29753e65b00e723220239bb20c175a1f3a4..88b0e3d2fd4742c50cd875726cf79b69b3d37274 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -124,7 +124,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
+ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+-pub use lower::{host_uses_wave32, set_host_max_wave};
++pub use lower::{host_uav_size_level, host_uses_wave32, set_host_max_wave, set_host_uav_size_level};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,

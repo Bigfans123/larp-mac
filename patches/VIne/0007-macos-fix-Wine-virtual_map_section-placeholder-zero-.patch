@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:28:31 +0800
+Subject: [PATCH 7/9] macos: fix Wine virtual_map_section placeholder zero-page
+ race
+
+Keep VPROT_COMMITTED clear across map_view() in virtual_map_section() so
+MEM_REPLACE_PLACEHOLDER keeps the anonymous placeholder PROT_NONE until
+map_file_into_view() atomically installs the section's backing pages via
+mmap(MAP_FIXED). Previously map_view() called set_vprot() -> mprotect(RW)
+on the zero-filled placeholder beforehand, causing concurrent threads to
+silently read 0 (intermittent 0xc0000005 null derefs during world load)
+and lose concurrent writes.
+---
+ .../ntdll-placeholder-no-zero-window.patch    | 50 +++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+ create mode 100644 tools/macos/patches/ntdll-placeholder-no-zero-window.patch
+
+diff --git a/tools/macos/patches/ntdll-placeholder-no-zero-window.patch b/tools/macos/patches/ntdll-placeholder-no-zero-window.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..7deb5f2f48260d924a718262c11a5e568f5fd891
+--- /dev/null
++++ b/tools/macos/patches/ntdll-placeholder-no-zero-window.patch
+@@ -0,0 +1,50 @@
++ntdll: keep placeholder PROT_NONE until section backing pages are mapped.
++
++In virtual_map_section(), map_view() ran with vprot (including VPROT_COMMITTED)
++before map_file_into_view(). For MEM_REPLACE_PLACEHOLDER, map_view() called
++set_vprot() -> mprotect(PROT_READ | PROT_WRITE) on the anonymous zero-filled
++placeholder before mmap(MAP_FIXED | MAP_SHARED, fd) installed the real section
++pages.
++
++When a runtime (such as larp's XMemMapPhysicalPages view joining/splitting)
++remaps views over live address space while other threads concurrently read or
++write unchanged neighbouring pages in the same view, those threads can hit that
++window without faulting: reads silently return 0 (causing intermittent null
++pointer dereference crashes 0xc0000005), and writes land in the disposable
++anonymous placeholder page and are silently lost when mmap(MAP_FIXED) replaces
++it microseconds later.
++
++Keep VPROT_COMMITTED clear across map_view() so the range stays PROT_NONE until
++map_file_into_view() atomically replaces it with the section's backing pages,
++then restore VPROT_COMMITTED on view->protect and page vprots before
++mprotect_range().
++
++Like Wine, this patch is under the LGPL 2.1 or later. Applied by
++tools/macos/build-crossover-wine.sh.
++
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3596,12 +3596,21 @@
++ 
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++ 
++-    res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
+++    /* Keep the range PROT_NONE until map_file_into_view() installs the section's
+++     * backing pages; calling mprotect(PROT_READ|PROT_WRITE) on the anonymous
+++     * placeholder inside map_view() briefly exposes readable/writable zero pages
+++     * to concurrent threads when replacing a placeholder over live memory. */
+++    res = map_view( &view, base, size, alloc_type, vprot & ~VPROT_COMMITTED, limit_low, limit_high, 0 );
++     if (res) goto done;
++ 
++     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
++     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++     if (res == STATUS_SUCCESS)
++     {
+++        if (vprot & VPROT_COMMITTED)
+++        {
+++            view->protect |= VPROT_COMMITTED;
+++            set_page_vprot_bits( view->base, view->size, VPROT_COMMITTED, 0 );
+++        }
++         /* file mappings must always be accessible */
++         mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
++ 

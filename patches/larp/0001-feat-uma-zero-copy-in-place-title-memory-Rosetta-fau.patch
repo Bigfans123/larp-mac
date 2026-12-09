@@ -1,0 +1,1595 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bigfans123 <366552618+Bigfans123@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:33:29 +0800
+Subject: [PATCH 01/11] feat(uma): zero-copy in-place title memory, Rosetta
+ fault guard, 64 MiB direct pieces, and 16 GiB RAM pressure
+
+---
+ crates/larp-gpu/src/cardmem.rs      |  96 +++++-
+ crates/larp-gpu/src/heapfeed.rs     |  36 +-
+ crates/larp-gpu/src/host.rs         | 145 +++++++-
+ crates/larp-gpu/src/lib.rs          |   6 +-
+ crates/larp-gpu/src/pager.rs        |  46 ++-
+ crates/larp-gpu/src/pieces.rs       | 138 +++++++-
+ crates/larp-gpu/src/shadow.rs       | 490 +++++++++++++++++++++++-----
+ crates/larp-gpu/src/sparse.rs       |   5 +
+ crates/larp-gpu/src/watch.rs        |  59 +++-
+ crates/larp-hle/src/modules/xmem.rs |   7 +-
+ 10 files changed, 894 insertions(+), 134 deletions(-)
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 073a3f81828c96fabcead988bfbc316349455bf9..a98b2982a83070f059411b9b9d2495cea4a9200d 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -149,6 +149,37 @@ struct Look {
+ 
+ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+ 
++/// Headroom of free host physical RAM kept on unified-memory GPUs (bytes) so
++/// GPU allocations share the system pool without driving macOS/Windows into swap.
++/// `LARP_UMA_RAM_HEADROOM_MB=<n>` overrides (`0` disables UMA RAM capping);
++/// default is `clamp(total / 8, 1536 MiB, 4096 MiB)` (~2 GiB on a 16 GiB Mac).
++fn uma_ram_headroom_bytes(total: u64) -> u64 {
++    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    let custom = *OVERRIDE.get_or_init(|| {
++        std::env::var("LARP_UMA_RAM_HEADROOM_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map(|mb| mb.min(1 << 20) << 20)
++    });
++    custom.unwrap_or_else(|| (total / 8).clamp(1536 << 20, 4096 << 20))
++}
++
++/// Effective card budget on a unified-memory host: caps `system` so GPU `used`
++/// leaves at least `headroom` of free host RAM (`avail`). When `avail` falls
++/// below `headroom`, the budget contracts below `used` by the deficit so
++/// `mips::Store::trim` and `shadow::let_go_idle` immediately shed caches.
++fn uma_budget(system: u64, used: u64, avail: u64, headroom: u64) -> u64 {
++    if headroom == 0 {
++        return system;
++    }
++    let ram_bound = if avail >= headroom {
++        used.saturating_add(avail - headroom)
++    } else {
++        used.saturating_sub(headroom - avail)
++    };
++    system.min(ram_bound)
++}
++
+ /// The figures of this frame and the streamed textures' heaps' bytes at the
+ /// look that gave them; the system is asked at the first call of a frame
+ /// (and after [`HELD`] where none begins). `None`: the system reports none.
+@@ -159,10 +190,31 @@ fn look() -> (Option<Figures>, u64) {
+         return (l.figures, l.heaps);
+     }
+     let asked = ASKED.load(Relaxed);
+-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+-        budget: if asked == 0 { system } else { system.min(asked) },
+-        system,
+-        used,
++    l.figures = crate::host::host().and_then(|h| {
++        let [system, used, ..] = h.video_memory()?;
++        let effective_system = if h.is_uma()
++            && let Some((avail, total)) = crate::host::physical_ram()
++        {
++            let headroom = uma_ram_headroom_bytes(total);
++            static SAID_UMA: std::sync::Once = std::sync::Once::new();
++            SAID_UMA.call_once(|| {
++                tracing::info!(
++                    total_mb = total >> 20,
++                    avail_mb = avail >> 20,
++                    headroom_mb = headroom >> 20,
++                    system_mb = system >> 20,
++                    "card memory: UMA host RAM pressure active (LARP_UMA_RAM_HEADROOM_MB to adjust)"
++                );
++            });
++            uma_budget(system, used, avail, headroom)
++        } else {
++            system
++        };
++        Some(Figures {
++            budget: if asked == 0 { effective_system } else { effective_system.min(asked) },
++            system,
++            used,
++        })
+     });
+     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+     PLACED_SINCE.store(0, Relaxed);
+@@ -352,3 +404,39 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+         mb(c[PLACED_SMALL_SAVED]),
+     )
+ }
++
++#[cfg(test)]
++mod uma_tests {
++    use super::*;
++
++    #[test]
++    fn uma_budget_caps_16gb_pressure_and_preserves_large_ram_hosts() {
++        const GIB: u64 = 1 << 30;
++        let system = 10_922 << 20; // ~10.67 GiB recommendedMaxWorkingSetSize on 16 GiB Mac
++        let headroom = 2 * GIB;
++
++        // Abundant free RAM on 16 GiB Mac at boot: budget contracts below 10 GiB
++        // (so `share_pool()` activates automatically on 16 GiB Macs).
++        let boot = uma_budget(system, 1 * GIB, 9 * GIB, headroom);
++        assert_eq!(boot, 8 * GIB);
++        assert!(boot < SHARE_UNDER);
++
++        // Under heavy gameplay load (avail == headroom): budget equals current
++        // Metal usage so `target()` triggers cache trimming before swap.
++        let tight = uma_budget(system, 5 * GIB, 2 * GIB, headroom);
++        assert_eq!(tight, 5 * GIB);
++        let f = Figures { budget: tight, system, used: 5 * GIB };
++        assert!(f.used > f.target());
++
++        // Swap emergency (avail < headroom): budget drops below `used` by deficit.
++        let emergency = uma_budget(system, 5 * GIB, 1 * GIB, headroom);
++        assert_eq!(emergency, 4 * GIB);
++
++        // Large-RAM UMA host (e.g. 64 GiB Mac Studio): never throttles below system budget.
++        let studio_sys = 48 * GIB;
++        assert_eq!(uma_budget(studio_sys, 6 * GIB, 48 * GIB, 4 * GIB), studio_sys);
++
++        // Headroom 0 disables UMA RAM-pressure capping.
++        assert_eq!(uma_budget(system, 5 * GIB, 512 << 20, 0), system);
++    }
++}
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index da3a9c08926093e1d2918667e8d80ca1c9235b75..bf60af3f933ee7afa74b5d3bc3b9f2f6e1a9cf56 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -112,6 +112,12 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
+ /// buffer that finds it cannot be ([`feeding`], [`refused`]).
+ static NOT_FED: AtomicBool = AtomicBool::new(false);
+ 
++/// Whether the graphics heap is wrapped directly in place over title memory
++/// on UMA (`OpenExistingHeapFromAddress`): CPU writes and GPU reads/writes
++/// share the same physical pages, so feed uploads and copy-queue sync are
++/// skipped.
++static IN_PLACE: AtomicBool = AtomicBool::new(false);
++
+ /// The title-side hooks are all in: announcements will come. Without this
+ /// the heap is not fed.
+ pub fn hooked() {
+@@ -121,7 +127,7 @@ pub fn hooked() {
+ /// Whether the heap is fed here (or is to be, once its title buffer is
+ /// asked for): otherwise a hook has nothing to tell.
+ pub fn on() -> bool {
+-    HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
++    HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire) && !IN_PLACE.load(Ordering::Acquire)
+ }
+ 
+ /// A title buffer `[start, start + len)` of the graphics heap is asked for
+@@ -376,6 +382,23 @@ fn no_upload_memory() {
+ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+     let (start, len) = shadow.span();
+     let (start, end) = (start as usize, (start + len) as usize);
++    if shadow.is_in_place() {
++        let mut feed = feed();
++        if feed.heap.is_some() {
++            return false;
++        }
++        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
++        let _ = FED.set(shadow.clone());
++        RANGE[0].store(start as u64, Ordering::Release);
++        RANGE[1].store(end as u64, Ordering::Release);
++        IN_PLACE.store(true, Ordering::Release);
++        drop(feed);
++        tracing::info!(
++            "the title's graphics heap {start:#x}+{len:#x}: wrapped in place (UMA zero-copy); no card duplicate, \
++             no staging uploads, no copy-queue sync"
++        );
++        return true;
++    }
+     let mut made: Option<Made> = None;
+     loop {
+         let mut feed = feed();
+@@ -440,6 +463,12 @@ pub(crate) fn holds(at: u64, len: u64) -> bool {
+     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+ }
+ 
++/// Whether title memory `[at, at + len)` overlaps any byte of the fed heap.
++pub(crate) fn overlaps(at: u64, len: u64) -> bool {
++    let end = RANGE[1].load(Ordering::Acquire);
++    end != 0 && at < end && at.saturating_add(len.max(1)) > RANGE[0].load(Ordering::Acquire)
++}
++
+ /// The fed heap's copy once its card buffer is made, with no lock: it is
+ /// made once and never let go (the feed holds it for the run), so what
+ /// is made on its buffer or answers with it needs no count of its own.
+@@ -492,7 +521,7 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
+ /// its copy queued in one section of the lock, so a later copy of the same
+ /// bytes holds later bytes.
+ pub fn written(address: usize, len: usize, event: Event) {
+-    if len == 0 || !on() {
++    if len == 0 || IN_PLACE.load(Ordering::Acquire) || !on() {
+         return;
+     }
+     let end = address.saturating_add(len);
+@@ -574,6 +603,9 @@ pub fn written(address: usize, len: usize, event: Event) {
+ /// card buffer as an announcement does, since title memory is the truth of
+ /// every byte the CPU writes there.
+ pub(crate) fn layer_wrote(at: usize, len: usize) {
++    if IN_PLACE.load(Ordering::Acquire) {
++        return;
++    }
+     let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+     if end != 0 && at < end && at.saturating_add(len) > start {
+         written(at, len, Event::Layer);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index f25957d74906e72d3ed66402caa6df40a8d0ebf5..d0aa5ceddb703908347163d633c55ba7a3520eb0 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -694,15 +694,21 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
+     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
+ }
+ 
+-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+-pub(crate) fn available_physical_ram() -> Option<u64> {
++/// Available and total physical RAM on the host in bytes, from
++/// `GlobalMemoryStatusEx`.
++pub(crate) fn physical_ram() -> Option<(u64, u64)> {
+     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+     // SAFETY: plain data the call fills in.
+     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+     // SAFETY: a sized structure.
+     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+-    ok.then_some(m.ullAvailPhys)
++    (ok && m.ullTotalPhys > 0).then_some((m.ullAvailPhys, m.ullTotalPhys))
++}
++
++/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
++pub(crate) fn available_physical_ram() -> Option<u64> {
++    physical_ram().map(|(avail, _)| avail)
+ }
+ 
+ /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
+@@ -15118,6 +15124,139 @@ impl Host {
+             }
+         }
+     }
++
++    /// Whether the host GPU shares unified memory (UMA) with the CPU (e.g.
++    /// Apple Silicon through `victory-d3d12`, or an APU). Cached once.
++    pub(crate) fn is_uma(&self) -> bool {
++        static UMA: OnceLock<bool> = OnceLock::new();
++        *UMA.get_or_init(|| {
++            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
++            // SAFETY: plain feature query into a local struct of its size.
++            let uma = unsafe {
++                self.device.CheckFeatureSupport(
++                    D3D12_FEATURE_ARCHITECTURE,
++                    (&raw mut arch).cast(),
++                    size_of_val(&arch) as u32,
++                )
++            }
++            .is_ok()
++                && arch.UMA.as_bool();
++            let same_segments = !uma
++                && self
++                    .video_memory()
++                    .is_some_and(|[local, _, shared, _]| local > 0 && local == shared);
++            let unified = uma || same_segments;
++            if unified {
++                tracing::info!(
++                    uma,
++                    same_segments,
++                    "unified memory architecture (UMA) detected on host GPU"
++                );
++            }
++            unified
++        })
++    }
++
++    /// Whether the host D3D12 driver supports zero-copy in-place title buffers
++    /// over committed process memory (`ID3D12Device3::OpenExistingHeapFromAddress`)
++    /// on a unified-memory GPU. Opt-out via `LARP_UMA_INPLACE=0`.
++    pub(crate) fn open_existing_heap_supported(&self) -> bool {
++        static SUPPORTED: OnceLock<bool> = OnceLock::new();
++        *SUPPORTED.get_or_init(|| {
++            if std::env::var("LARP_UMA_INPLACE").is_ok_and(|v| v == "0") {
++                tracing::info!("UMA zero-copy in-place title memory disabled (LARP_UMA_INPLACE=0)");
++                return false;
++            }
++            if !self.is_uma() {
++                return false;
++            }
++            use windows_sys::Win32::System::Memory::{
++                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
++            };
++            const PROBE_BYTES: usize = 64 << 10;
++            // SAFETY: standalone committed allocation freed below after dropping
++            // any opened heap/buffer.
++            let ptr = unsafe {
++                VirtualAlloc(std::ptr::null(), PROBE_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
++            };
++            if ptr.is_null() {
++                return false;
++            }
++            let opened = open_existing_heap_buffer(&self.device, ptr as usize, PROBE_BYTES as u64);
++            let ok = opened.is_some();
++            drop(opened);
++            // SAFETY: `ptr` was allocated with `VirtualAlloc`.
++            unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
++            if ok {
++                tracing::info!(
++                    "UMA zero-copy in-place title memory active (OpenExistingHeapFromAddress; LARP_UMA_INPLACE=0 to disable)"
++                );
++            }
++            ok
++        })
++    }
++
++    /// Wraps committed page-aligned title memory `[address, address + width)`
++    /// directly via `ID3D12Device3::OpenExistingHeapFromAddress` and
++    /// `CreatePlacedResource` with no duplicate allocation or copy, returning
++    /// `(buffer, heap, width)` where `width = len.next_multiple_of(4096)`.
++    ///
++    /// Returns `None` if UMA in-place is unavailable, `address` is not 4 KiB
++    /// aligned, `len < 4096`, or the span contains uncommitted pages.
++    pub(crate) fn open_existing_buffer(&self, address: usize, len: usize) -> Option<(ID3D12Resource, ID3D12Heap, u64)> {
++        const PAGE: usize = 4096;
++        if address == 0 || len < PAGE || !address.is_multiple_of(PAGE) {
++            return None;
++        }
++        let width = len.checked_next_multiple_of(PAGE)?;
++        address.checked_add(width)?;
++        if !self.open_existing_heap_supported() {
++            return None;
++        }
++        let (buffer, heap) = open_existing_heap_buffer(&self.device, address, width as u64)?;
++        Some((buffer, heap, width as u64))
++    }
++}
++
++/// Opens a D3D12 heap over committed process memory at `address` and places a
++/// UAV-capable buffer of `width` bytes at offset 0.
++fn open_existing_heap_buffer(device: &ID3D12Device, address: usize, width: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
++    let device3: ID3D12Device3 = device.cast().ok()?;
++    // SAFETY: `address` is 4 KiB aligned and live; drivers that do not support
++    // `OpenExistingHeapFromAddress` or see uncommitted pages return an error.
++    let heap: ID3D12Heap = unsafe { device3.OpenExistingHeapFromAddress(address as *const std::ffi::c_void) }.ok()?;
++    // SAFETY: `heap` is live.
++    if unsafe { heap.GetDesc() }.SizeInBytes < width {
++        return None;
++    }
++    let mut desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++        Width: width,
++        Height: 1,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++        ..Default::default()
++    };
++    for flags in [
++        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++    ] {
++        desc.Flags = flags;
++        let mut placed: Option<ID3D12Resource> = None;
++        // SAFETY: plain placement at offset 0 of a live heap of at least `width` bytes.
++        let made = unsafe {
++            device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut placed)
++        };
++        if made.is_ok()
++            && let Some(buffer) = placed
++            && unsafe { buffer.GetGPUVirtualAddress() } != 0
++        {
++            return Some((buffer, heap));
++        }
++    }
++    None
+ }
+ 
+ /// For adapters without device-removed data (the software one): the last
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index d46ecd23728f8d455b04a784f933b238cbdf94e6..ba2ec7354b2dff0e3e4a1537d9e8741cb5381fcd 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -198,9 +198,9 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
+     let _ = (origin, map, pages);
+ }
+ pub use watch::{
+-    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
+-    title_memory_remapping,
+-    title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
++    ViewShort, fault_tracking, kernel_write_begins, kernel_wrote, rosetta, title_memory_reading,
++    title_memory_remapped, title_memory_remapping, title_memory_view_again, title_memory_view_call,
++    title_memory_view_cut, title_memory_view_short,
+ };
+ 
+ pub mod hud_layout;
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 211e3b224e7b9f67adcd8296e302e3b9b1e3d5fd..605ce5666cf6625221295ba2e1ff03ca2d0e9f21 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -177,14 +177,20 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
+ /// and the layer's own heaps; a third leaves that memory its room while
+ /// staying near the 2500 MB the setup guide recommends there.
+ /// [`lower_budget`] still only ever lowers.
+-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
++fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64, uma: bool) -> u64 {
+     if asked != 0 {
+         return asked;
+     }
+-    if physical == 0 || physical >= (10 << 30) {
++    // On unified-memory GPUs (e.g. 16 GiB Apple Silicon where `physical` is
++    // ~10.67 GiB recommendedMaxWorkingSetSize while CPU+GPU share one pool),
++    // use the smaller of `physical` and UMA-pressure-adjusted `process_budget`
++    // so 16 GiB Macs scale down cleanly while 32 GiB+ Macs stay uncapped.
++    let gate = if uma && process_budget != 0 { physical.min(process_budget) } else { physical };
++    if gate == 0 || gate >= (10 << 30) {
+         return 0;
+     }
+-    (process_budget.min(physical) / 3) & !0xFFFF
++    let basis = if process_budget != 0 { process_budget.min(gate) } else { gate };
++    (basis / 3) & !0xFFFF
+ }
+ 
+ /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
+@@ -230,9 +236,9 @@ fn lower_budget() {
+     let asked = ASKED.load(Relaxed) & !0xFFFF;
+     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
+     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
++    let (physical, uma) = crate::host::host().map_or((0, false), |h| (h.adapter_memory(), h.is_uma()));
+     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+-    let asked = auto_stream_budget(asked, process, physical);
++    let asked = auto_stream_budget(asked, process, physical, uma);
+     if asked == 0 {
+         return;
+     }
+@@ -1267,22 +1273,28 @@ mod tests {
+     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+         const MIB: u64 = 1 << 20;
+         // An asked-for budget always stands, whatever the card.
+-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
+-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
++        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
++        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
++        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 11 << 30, true), 2000 * MIB);
+         // No ask: a third of the smaller of process budget and the adapter's
+         // physical memory, gated on the physical size being under 10 GiB.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+-        // A larger adapter whose process budget currently sits below the
+-        // gate (pressure, or a low --card-budget) is not a small card.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
+-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
++        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
++        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30, false), 2 << 30);
++        // A larger discrete adapter whose process budget currently sits below
++        // the gate (pressure, or a low --card-budget) is not a small card.
++        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30, false), 0);
++        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30, false), 0);
++        // A 16 GiB UMA host whose Metal working-set size is ~10.67 GiB but
++        // whose UMA-adjusted process budget is 8 GiB scales down to ~2.67 GiB;
++        // a 32 GiB+ UMA host (20 GiB budget) stays uncapped.
++        assert_eq!(auto_stream_budget(0, 8 << 30, 10_922 * MIB, true), ((8 << 30) / 3) & !0xFFFF);
++        assert_eq!(auto_stream_budget(0, 20 << 30, 24 << 30, true), 0);
+         // At and above the physical gate, and with either figure unknown,
+         // nothing is asked for.
+-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
+-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
+-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
++        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30, false), 0);
++        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30, false), 0);
++        assert_eq!(auto_stream_budget(0, 0, 0, false), 0);
++        assert_eq!(auto_stream_budget(0, 8 << 30, 0, false), 0);
+     }
+ 
+     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
+diff --git a/crates/larp-gpu/src/pieces.rs b/crates/larp-gpu/src/pieces.rs
+index ca9ee9f12d885bb1c6b459451f8b30267af22f67..2f488a9eddd83f6c02745369d15b283d75f0138b 100644
+--- a/crates/larp-gpu/src/pieces.rs
++++ b/crates/larp-gpu/src/pieces.rs
+@@ -120,12 +120,14 @@ use crate::shadow::Shadow;
+ 
+ /// A large buffer's bytes, and a slot of the address range.
+ pub(crate) const LARGE: u64 = 256 << 20;
++/// On UMA hosts without Tier 2 tiled resources, commit smaller 64 MiB large
++/// buffers per 256 MiB slot (when at least 16 slots are reserved) and reclaim
++/// empty ones on settle so streamed geometry scales down cleanly on 16 GiB Macs.
++const UMA_WHOLE_LARGE: u64 = 64 << 20;
+ /// The bytes at the end of every buffer no piece takes.
+ const TAIL: u64 = 1 << 20;
+ /// A piece's alignment and unit.
+ const UNIT: u64 = 256;
+-/// The units of a large buffer pieces may take.
+-const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
+ /// A piece over this many bytes gets a buffer of its own.
+ const OWN: u64 = LARGE / 2;
+ /// The bytes of a large buffer that get their memory together: large enough
+@@ -246,8 +248,14 @@ impl Piece {
+ /// A buffer of pieces: a large one (its free units) or one of its own.
+ struct Buffer {
+     resource: ID3D12Resource,
++    /// Persistent CPU mapping on UMA (`shared_buffer`), or null on discrete/sparse.
++    /// Allows `pieces::make` to write freshly allocated units directly without
++    /// staging upload buffers or copy-queue blits.
++    data: *mut u8,
+     /// The slots it takes.
+     slots: u32,
++    /// Total allocatable units for a large buffer (0 for an own buffer).
++    cap_units: u32,
+     /// A large buffer's free units: first unit → units, apart.
+     free: Option<BTreeMap<u32, u32>>,
+     /// A large buffer that is a reserved one: its memory follows its
+@@ -358,12 +366,36 @@ impl State {
+             add(SETTLED, 1);
+             match rest {
+                 Rest::Units(slot, first, n, span) => {
+-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
++                    let mut reclaim = false;
++                    if let Some(b) = self.buffers.get_mut(&slot)
++                        && let Some(free) = b.free.as_mut()
++                    {
+                         give(free, first, n);
++                        reclaim = b.sparse.is_none()
++                            && b.cap_units > 0
++                            && free.len() == 1
++                            && free.get(&0) == Some(&b.cap_units);
+                     }
+                     if let Some(span) = span {
+                         dropped.push(SettledDrop::Span(span));
+                     }
++                    // On non-sparse hosts (e.g. UMA 64 MiB pools), release empty
++                    // large buffers once all their pieces have settled, keeping
++                    // at least one warm large buffer to avoid allocation churn.
++                    if reclaim && self.buffers.values().filter(|b| b.free.is_some()).count() > 1
++                        && let Some(b) = self.buffers.remove(&slot)
++                    {
++                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
++                        for s in slot..slot + b.slots {
++                            self.taken[s as usize] = false;
++                            if let Some(e) = shadows.get_mut(s as usize) {
++                                *e = None;
++                            }
++                        }
++                        let start = slot_address(slot);
++                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
++                        dropped.push(SettledDrop::Buffer(b));
++                    }
+                 }
+                 Rest::Own(slot) => {
+                     if let Some(b) = self.buffers.remove(&slot) {
+@@ -428,14 +460,15 @@ impl State {
+         } else {
+             None
+         };
+-        let resource = match &sparse {
++        let made = match &sparse {
+             Some(s) => {
+                 crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
+-                Some(s.resource().clone())
++                Some((s.resource().clone(), std::ptr::null_mut()))
+             }
+-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
++            None if host.is_uma() => host.shared_buffer(crate::hostmem::Pool::Geometry, size),
++            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size).map(|r| (r, std::ptr::null_mut())),
+         };
+-        let Some(resource) = resource else {
++        let Some((resource, data)) = made else {
+             add(NO_BUFFER, 1);
+             said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
+             return None;
+@@ -455,8 +488,9 @@ impl State {
+             }
+             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+         }
+-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
++        let cap_units = if large { ((size - TAIL) / UNIT) as u32 } else { 0 };
++        let free = large.then(|| BTreeMap::from([(0, cap_units)]));
++        self.buffers.insert(slot, Buffer { resource, data, slots, cap_units, free, sparse });
+         if large {
+             self.large_made += 1;
+             add(LARGE_MADE, 1);
+@@ -471,7 +505,13 @@ impl State {
+     /// it holds of a reserved buffer. `None` too (counted with no buffer)
+     /// where the card has no memory for a chunk it needs.
+     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+-        if len > OWN {
++        let total_slots = (RANGE[1].load(Relaxed) / LARGE) as usize;
++        let uma_whole = total_slots >= 16
++            && crate::host::host().is_some_and(|h| h.is_uma())
++            && !crate::sparse::geometry_supported();
++        let large_size = if uma_whole { UMA_WHOLE_LARGE } else { LARGE };
++        let own_limit = if uma_whole { UMA_WHOLE_LARGE / 2 } else { OWN };
++        if len > own_limit {
+             let size = (len + TAIL).next_multiple_of(1 << 16);
+             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
+             return Some((slot, 0, None));
+@@ -488,7 +528,7 @@ impl State {
+         let (slot, first) = match found {
+             Some(found) => found,
+             None => {
+-                let slot = self.new_buffer(1, LARGE, true)?;
++                let slot = self.new_buffer(1, large_size, true)?;
+                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
+                 (slot, take_units(free, n)?)
+             }
+@@ -686,7 +726,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+     let kind = kind_of(vtable);
+     let plen = (len as u64).max(1).next_multiple_of(UNIT);
+     let settled_drop;
+-    let (address, id) = {
++    let (address, id, direct) = {
+         let mut g = state();
+         let s = g.get_or_insert_with(State::default);
+         settled_drop = s.settle();
+@@ -721,6 +761,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+         let address = slot_address(slot) + offset;
+         s.next_id += 1;
+         let id = s.next_id;
++        let direct = s.buffers.get(&slot).and_then(|b| {
++            (!b.data.is_null()).then(|| (b.resource.clone(), b.data as usize, offset as usize))
++        });
+         s.pieces.insert(
+             address,
+             Piece {
+@@ -743,7 +786,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+             s.by_system.entry(part).or_default().push(address);
+         }
+         s.by_object.insert(object, address);
+-        (address, id)
++        (address, id, direct)
+     };
+     if !settled_drop.is_empty() {
+         crate::host::reap_now(0, settled_drop);
+@@ -751,7 +794,24 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+     add(MADE + kind as usize, 1);
+     #[cfg(feature = "diagnostics")]
+     made_bind(bind, kind, vtable);
+-    go_up(address, id, system, len, 0);
++    if let Some((_keep, base, offset)) = direct {
++        if len > 0 {
++            // SAFETY: `_keep` holds a COM reference to the mapped UMA shared
++            // buffer covering `[offset, offset + plen)`; these freshly allocated
++            // units have no in-flight GPU readers (guaranteed by `settle`).
++            let dst = unsafe { std::slice::from_raw_parts_mut((base as *mut u8).add(offset), len) };
++            if !crate::host::read_title(system as *const u8, dst) {
++                add(UNREADABLE, 1);
++            }
++        }
++        let tail = (plen as usize).saturating_sub(len);
++        if tail > 0 {
++            // SAFETY: within `[offset, offset + plen)` of the mapped buffer.
++            unsafe { std::ptr::write_bytes((base as *mut u8).add(offset + len), 0, tail) };
++        }
++    } else {
++        go_up(address, id, system, len, 0);
++    }
+     add(MADE_BYTES, len as u64);
+     #[cfg(feature = "diagnostics")]
+     add(MADE_US, began.elapsed().as_micros() as u64);
+@@ -1550,3 +1610,53 @@ pub(crate) fn report(frames: f64) {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod uma_pieces_tests {
++    use super::*;
++
++    #[test]
++    fn uma_pieces_uses_64mib_mapped_pools_and_reclaims_empty_buffers() {
++        let Some(h) = crate::host::host() else {
++            eprintln!("no host GPU available: skipped");
++            return;
++        };
++        if !h.is_uma() {
++            eprintln!("non-UMA host: skipped");
++            return;
++        }
++        // Open a 16-slot virtual range (4 GiB address span, zero RAM committed).
++        open(0x5000_0000_0000, 16 * LARGE as usize);
++
++        let mut s = State::default();
++        // Allocate two 24 MiB pieces -> fits in first 64 MiB UMA pool (24 + 24 <= 63 MiB).
++        let (slot0, off0, span0) = s.room(24 << 20).expect("piece 0");
++        assert!(span0.is_none());
++        let (slot1, off1, _) = s.room(24 << 20).expect("piece 1");
++        assert_eq!(slot0, slot1, "first two 24 MiB pieces share one 64 MiB UMA pool");
++        assert_eq!(off0, 0);
++        assert_eq!(off1, 24 << 20);
++        {
++            let b0 = &s.buffers[&slot0];
++            assert!(!b0.data.is_null(), "UMA non-sparse pieces pool must be CPU-mapped for direct writes");
++            assert_eq!(b0.cap_units, ((UMA_WHOLE_LARGE - TAIL) / UNIT) as u32);
++        }
++
++        // Third 24 MiB piece spills into a second 64 MiB UMA pool.
++        let (slot2, off2, _) = s.room(24 << 20).expect("piece 2");
++        assert_ne!(slot2, slot0, "third 24 MiB piece allocates a second 64 MiB UMA pool");
++        assert_eq!(off2, 0);
++        assert_eq!(s.buffers.len(), 2);
++
++        // Release third piece (started submission 0 <= finished 0) and settle:
++        // the second 64 MiB pool is completely empty and must be reclaimed while
++        // the first pool remains live.
++        s.resting.push_back((0, Rest::Units(slot2, 0, ((24 << 20) / UNIT) as u32, None)));
++        let dropped = s.settle();
++        assert_eq!(dropped.len(), 1, "empty second 64 MiB pool should be reclaimed");
++        assert_eq!(s.buffers.len(), 1, "only the busy first pool should remain");
++        assert!(s.buffers.contains_key(&slot0));
++        assert!(!s.taken[slot2 as usize]);
++        drop(dropped);
++    }
++}
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index caf3753f0502f1a66458e1f8653e9a0b3642c1c3..2e5f5ffd7c9a05507e572ba99ed68220c5fed6b8 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -136,14 +136,27 @@ pub(crate) struct Shadow {
+     /// write-combined heap's buffers), and at which generation
+     /// (`crate::finals`).
+     held: crate::finals::Held,
+-}
+-
+-/// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
++    /// Wrapped directly over committed title memory on UMA
++    /// (`OpenExistingHeapFromAddress`): CPU and GPU share the same physical
++    /// pages, so refreshes, snapshots, comparisons, and writebacks are no-ops.
++    in_place: bool,
++    /// Actual width (4 KiB-aligned) of the in-place placed buffer.
++    in_place_width: u64,
++    /// Keeps the `ID3D12Heap` opened over title memory alive for the buffer's
++    /// lifetime (empty when `lines` already holds the heap).
++    #[allow(dead_code)]
++    in_place_heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
++}
++
++/// The host heap a copy's buffer is placed in, from `lead` to its end,
+ /// and the buffers placed in it from another 64 KiB line on
+ /// ([`Shadow::on_element`]).
+ struct Lines {
+     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+-    /// The copy's buffer's bytes; the heap has [`LEAD`] more below them.
++    /// Bytes of the heap below the copy's main buffer (`LEAD` on discrete,
++    /// `0` when wrapped in place over title memory).
++    lead: u64,
++    /// The copy's buffer's bytes; the heap has `lead` more below them.
+     bytes: u64,
+     /// By the heap byte it starts at: the buffer from there to the heap's
+     /// end. Made at the first view that needs it and kept while the copy
+@@ -164,14 +177,17 @@ const LEAD: u64 = 2 << 16;
+ /// are tried before those below it, nearest first. `None` if no line up to
+ /// the view's byte has it, or `element` is 0.
+ fn grid_start(offset: u64, element: u64, lead: u64) -> Option<u64> {
+-    const LINE: u64 = 1 << 16;
+-    if element == 0 {
++    grid_start_step(offset, element, lead, 1 << 16)
++}
++
++fn grid_start_step(offset: u64, element: u64, lead: u64, line: u64) -> Option<u64> {
++    if element == 0 || line == 0 {
+         return None;
+     }
+     let at = lead.checked_add(offset)?;
+     // The grid repeats within `element` lines either way.
+-    let above = (1..element).map(|k| lead + k * LINE);
+-    let below = (1..element).filter_map(|k| lead.checked_sub(k * LINE));
++    let above = (1..element).map(|k| lead + k * line);
++    let below = (1..element).filter_map(|k| lead.checked_sub(k * line));
+     above.chain(below).find(|&from| from <= at && (at - from).is_multiple_of(element))
+ }
+ 
+@@ -282,6 +298,10 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
+     (size / PIECE as u64 + 2) * 16
+ }
+ 
++/// Live zero-copy UMA in-place shadows (`OpenExistingHeapFromAddress`) and
++/// their wrapped bytes (0 extra host allocation beyond title memory).
++static IN_PLACE_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
+ /// A buffer of `size` bytes in the card's memory for a title buffer's
+ /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
+ /// and below 1 GiB (the compare counts in 32 bits), and the
+@@ -292,7 +312,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
+         return None;
+     }
+     let host = host()?;
+-    if !host.card_ready() {
++    // On UMA, `shared_buffer` already sits in unified GPU-speed memory; a
++    // second card copy + hash buffer only doubles RAM and wastes GPU passes.
++    if host.is_uma() || !host.card_ready() {
+         return None;
+     }
+     // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
+@@ -402,6 +424,11 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
+ /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
+ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+     let host = host()?;
++    // On UMA, `shared_buffer` is already full-speed shared memory without WC
++    // readback penalties.
++    if host.is_uma() {
++        return None;
++    }
+     let room = crate::cardmem::may_place(size);
+     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+         if room {
+@@ -1481,7 +1508,10 @@ impl Drop for Shadow {
+         if self.mapped {
+             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
+         }
+-        if self.uploaded.is_some() {
++        if self.in_place {
++            IN_PLACE_LIVE[0].fetch_sub(1, Ordering::Relaxed);
++            IN_PLACE_LIVE[1].fetch_sub(self.in_place_width, Ordering::Relaxed);
++        } else if self.uploaded.is_some() {
+             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+         } else if self.fed {
+@@ -1785,10 +1815,21 @@ impl Shadow {
+     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
+     /// has room past the title's last byte.
+     pub(crate) fn room(&self, address: u64) -> u64 {
+-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
++        let width = if self.in_place {
++            self.in_place_width
++        } else if self.owned {
++            self.len.next_multiple_of(1 << 16)
++        } else {
++            self.len
++        };
+         (self.start + width).saturating_sub(address)
+     }
+ 
++    /// Whether this copy wraps title memory directly in place on UMA.
++    pub(crate) fn is_in_place(&self) -> bool {
++        self.in_place
++    }
++
+     /// Whether the memory behind the copy turned out not to be write-watched:
+     /// every refresh then copies its whole range.
+     pub(crate) fn unwatched(&self) -> bool {
+@@ -1845,8 +1886,8 @@ impl Shadow {
+     /// and what the title declared (diagnostics, `crate::askwhy`).
+     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
+-        // The layer's card buffer: only held.
+-        if self.owned {
++        // The layer's card buffer or UMA in-place title memory: only held.
++        if self.owned || self.in_place {
+             self.owned_use(list, address, len, ask);
+             return;
+         }
+@@ -1860,7 +1901,7 @@ impl Shadow {
+     /// or holds this copy whose card buffer is the layer's.
+     #[cfg(feature = "diagnostics")]
+     pub(crate) fn refresh_asked(self: &Arc<Self>, list: &HostList, address: u64, len: u64) -> bool {
+-        if self.owned {
++        if self.owned || self.in_place {
+             return list.holds_copy(self);
+         }
+         let len = len.min(self.start + self.len - address);
+@@ -1868,11 +1909,11 @@ impl Shadow {
+     }
+ 
+     /// Whether the copy's card buffer is the layer's own (memory the GPU
+-    /// owns, a buffer of pieces, and unlike [`Shadow::owned`] also a buffer
+-    /// object's copy and the fed heap): what a list needs of it is only
+-    /// that the list holds it ([`Shadow::owned_use`]).
++    /// owns, a buffer of pieces, UMA in-place title memory, and unlike
++    /// [`Shadow::owned`] also a buffer object's copy and the fed heap): what
++    /// a list needs of it is only that the list holds it ([`Shadow::owned_use`]).
+     pub(crate) fn only_held(&self) -> bool {
+-        self.owned
++        self.owned || self.in_place
+     }
+ 
+     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
+@@ -1909,6 +1950,10 @@ impl Shadow {
+             }
+             return first;
+         }
++        // UMA in-place title memory: CPU and GPU share the same pages directly.
++        if self.in_place {
++            return first;
++        }
+         #[cfg(feature = "diagnostics")]
+         crate::regions::kept(address as usize, len as usize);
+         #[cfg(not(feature = "diagnostics"))]
+@@ -1923,7 +1968,7 @@ impl Shadow {
+     /// the list is reset.
+     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
+-        if self.owned {
++        if self.owned || self.in_place {
+             self.owned_use(list, address, len, ask);
+             return;
+         }
+@@ -1977,6 +2022,62 @@ impl Shadow {
+             uploaded: None,
+             readback: None,
+             held: Default::default(),
++            in_place: false,
++            in_place_width: 0,
++            in_place_heap: None,
++        }
++    }
++
++    /// A zero-copy UMA shadow wrapping committed title memory `[start, start + width)`
++    /// directly via `OpenExistingHeapFromAddress`.
++    fn new_in_place(
++        buffer: ID3D12Resource,
++        heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
++        start: u64,
++        len: u64,
++        width: u64,
++        window: bool,
++    ) -> Shadow {
++        // SAFETY: a live buffer.
++        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
++        LIVE[0].fetch_add(1, Ordering::Relaxed);
++        LIVE[1].fetch_add(len, Ordering::Relaxed);
++        IN_PLACE_LIVE[0].fetch_add(1, Ordering::Relaxed);
++        IN_PLACE_LIVE[1].fetch_add(width, Ordering::Relaxed);
++        Shadow {
++            buffer,
++            host_shape: std::sync::OnceLock::new(),
++            data: start as *mut u8,
++            gpu,
++            start,
++            len,
++            copied: Mutex::new(Vec::new()),
++            watched: AtomicU8::new(NOT_WATCHED),
++            pending: Mutex::default(),
++            flights: Mutex::default(),
++            before: Mutex::default(),
++            used: AtomicU64::new(crate::host::moment()),
++            asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
++            unsized_asks: AtomicU64::new(0),
++            id: {
++                static NEXT: AtomicU64 = AtomicU64::new(1);
++                NEXT.fetch_add(1, Ordering::Relaxed)
++            },
++            card: None,
++            seen: AtomicU64::new(u64::MAX),
++            window,
++            mapped: false,
++            owned: false,
++            taken: false,
++            pieces: false,
++            fed: false,
++            lines: None,
++            uploaded: None,
++            readback: None,
++            held: Default::default(),
++            in_place: true,
++            in_place_width: width,
++            in_place_heap: heap,
+         }
+     }
+ 
+@@ -2059,21 +2160,28 @@ impl Shadow {
+     /// ([`Shadow::fed_copy`]): they have that shape, but title memory holds
+     /// their bytes too, and the layer's readers read them there.
+     pub(crate) fn owned(&self) -> bool {
+-        self.owned && self.uploaded.is_none() && !self.fed
+-    }
+-
+-    /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
+-    /// card's memory of the heap's title buffer's size on 64 KiB, made
+-    /// zeroed, that no CPU maps, placed over a host heap of its own
+-    /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
+-    /// everything that binds, views or keeps a copy works on it unchanged:
+-    /// nothing refreshes it, guards it, compares it or copies it back
+-    /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
+-    /// its bytes go up from title memory through the feed. Not counted with
+-    /// the copies of memory the GPU owns.
++        self.owned && self.uploaded.is_none() && !self.fed && !self.in_place
++    }
++
++    /// The title's graphics heap fed (`crate::heapfeed`): on UMA, wrapped
++    /// directly in place over title memory (`OpenExistingHeapFromAddress`) so
++    /// no 174 MB duplicate buffer or per-frame upload copies are needed; on
++    /// discrete GPUs, a buffer in the card's memory placed over a host heap
++    /// with [`LEAD`] bytes below it.
+     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
++        let host = host()?;
++        if !meets_loose(start, len)
++            && let Some((buffer, heap, width)) = host.open_existing_buffer(start as usize, len as usize)
++        {
++            crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, in place (UMA)"));
++            let mut shadow = Shadow::new_in_place(buffer, None, start, len, width, false);
++            shadow.owned = true;
++            shadow.fed = true;
++            shadow.lines = Some(Lines { heap, lead: 0, bytes: width, made: Mutex::new(Vec::new()) });
++            return Some(shadow);
++        }
+         let size = len.next_multiple_of(1 << 16);
+-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
++        let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
+         // SAFETY: a live buffer.
+         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+@@ -2081,7 +2189,7 @@ impl Shadow {
+         *shadow.watched.get_mut() = NOT_WATCHED;
+         shadow.owned = true;
+         shadow.fed = true;
+-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
++        shadow.lines = Some(Lines { heap, lead: LEAD, bytes: size, made: Mutex::new(Vec::new()) });
+         Some(shadow)
+     }
+ 
+@@ -2126,13 +2234,20 @@ impl Shadow {
+     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
+         let lines = self.lines.as_ref()?;
+         let offset = address.checked_sub(self.start)?;
+-        let from = grid_start(offset, element, LEAD)?;
+-        let end = LEAD + lines.bytes;
++        let from = grid_start(offset, element, lines.lead).or_else(|| {
++            // In-place UMA heaps (`lead == 0`) support 4 KiB placed offsets
++            // inside the same `MTLBuffer`, covering offsets >= 8 KiB in the
++            // first 64 KiB line (e.g. 12-byte views at 8,656 / 30,032).
++            (self.in_place && lines.lead == 0)
++                .then(|| grid_start_step(offset, element, 0, 4096))
++                .flatten()
++        })?;
++        let end = lines.lead + lines.bytes;
+         if from >= end {
+             return None;
+         }
+         let bytes = end - from;
+-        let at = LEAD + offset - from;
++        let at = lines.lead + offset - from;
+         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
+         if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+             return Some((buffer.1.clone(), at, bytes));
+@@ -2157,10 +2272,10 @@ impl Shadow {
+     }
+ 
+     /// Whether what shaders write stays in the host buffer with nothing to
+-    /// declare, compare or copy back: the fed heap (its card buffer holds
+-    /// the card's writes alone).
++    /// declare, compare or copy back: the fed heap and UMA in-place buffers
++    /// (whose host buffer is title memory itself).
+     pub(crate) fn writes_stay(&self) -> bool {
+-        self.fed
++        self.fed || self.in_place
+     }
+ 
+     /// The readback object this is the copy of (`crate::copyback`).
+@@ -2187,8 +2302,19 @@ impl Shadow {
+     /// apart from the copies of memory the GPU owns.
+     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+         let (start, len) = (object.start as u64, object.len as u64);
++        let host = host()?;
++        if !meets_loose(start, len)
++            && !crate::heapfeed::overlaps(start, len)
++            && let Some((buffer, heap, width)) = host.open_existing_buffer(start as usize, len as usize)
++        {
++            crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, in place (UMA)"));
++            let mut shadow = Shadow::new_in_place(buffer, Some(heap), start, len, width, false);
++            shadow.owned = true;
++            shadow.uploaded = Some(object);
++            return Some(shadow);
++        }
+         let size = len.next_multiple_of(1 << 16);
+-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
++        let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+         // SAFETY: a live buffer.
+         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+@@ -2220,10 +2346,9 @@ impl Shadow {
+     #[track_caller]
+     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+-        // The fed heap: what shaders write stays in its card buffer, and
+-        // nothing comes back (the title's CPU reads none of it). The list
+-        // holds it, as any copy it uses.
+-        if self.fed {
++        // The fed heap and UMA in-place title buffers: GPU writes land directly
++        // where shaders and CPU expect them, with no snapshot or copy-back.
++        if self.fed || self.in_place {
+             list.hold_copy(self);
+             return;
+         }
+@@ -2269,7 +2394,7 @@ impl Shadow {
+     /// such ranges) to 26-120 ms, 62% of the submitting thread (a run's
+     /// profile: `copy_jobs` in `take_snapshots`, the loads of the copy).
+     pub(crate) fn closing(&self, address: usize, len: usize) {
+-        if self.owned {
++        if self.owned || self.in_place {
+             return;
+         }
+         let range = (address, address + len);
+@@ -2291,7 +2416,7 @@ impl Shadow {
+     /// memory (fresh snapshots cost ~2.3 million page faults per world
+     /// frame).
+     pub(crate) fn writing(&self, address: usize, len: usize) {
+-        if self.owned {
++        if self.owned || self.in_place {
+             return;
+         }
+         if self.mapped {
+@@ -2400,8 +2525,8 @@ impl Shadow {
+     /// differ from the snapshot, found beforehand ([`find_all`]).
+     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Vec<(usize, usize)>) -> usize {
+         let _zone = larp_tracy::zone!("what shaders wrote: copy back");
+-        // (Memory the GPU owns has no declared ranges to put back.)
+-        if self.owned {
++        // (Memory the GPU owns or UMA in-place title memory has no declared ranges to put back.)
++        if self.owned || self.in_place {
+             return 0;
+         }
+         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+@@ -2489,7 +2614,7 @@ impl Shadow {
+     /// memory. Returns the bytes written to title memory.
+     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
+         let start = self.start as usize;
+-        if self.card.is_some() || self.owned || n == 0 || at + n > self.len as usize {
++        if self.card.is_some() || self.owned || self.in_place || n == 0 || at + n > self.len as usize {
+             return 0;
+         }
+         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+@@ -2652,8 +2777,8 @@ impl Shadow {
+     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+         let (from, to) = (address.max(start), (address + len).min(end));
+-        // Memory the GPU owns: the title's bytes are never put in.
+-        if from >= to || self.owned {
++        // Memory the GPU owns or UMA in-place: the title's bytes are never copied in.
++        if from >= to || self.owned || self.in_place {
+             return false;
+         }
+         // Not the closed ranges ([`Shadow::closing`]): a card copy of a
+@@ -2773,8 +2898,8 @@ impl Shadow {
+     /// write-watched). Returns the bytes copied.
+     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+         let _zone = larp_tracy::zone_fine!("mirror: bring a range up to date");
+-        // Memory the GPU owns: the copy holds its bytes.
+-        if self.owned {
++        // Memory the GPU owns or UMA in-place: the buffer already holds the bytes.
++        if self.owned || self.in_place {
+             return 0;
+         }
+         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+@@ -3087,7 +3212,7 @@ impl Shadow {
+     /// Returns the ranges after joining, the bytes copied and the bytes
+     /// left alone under shader writes.
+     pub(crate) fn take_exact(&self, ranges: &[(usize, usize)]) -> (usize, usize, usize) {
+-        if self.owned {
++        if self.owned || self.in_place {
+             return (0, 0, 0);
+         }
+         let ranges = self.cut(ranges);
+@@ -3344,6 +3469,8 @@ impl Shadow {
+     pub(crate) fn placement(&self) -> &'static str {
+         if self.pieces {
+             "pieces"
++        } else if self.in_place {
++            "inplace"
+         } else if self.uploaded.is_some() {
+             "uploaded"
+         } else if self.fed {
+@@ -3672,7 +3799,9 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
+     };
+     match shadow {
+         Some(shadow) => {
+-            owned_upload(&shadow, Upload::Written);
++            if !shadow.in_place {
++                owned_upload(&shadow, Upload::Written);
++            }
+             crate::bufobj::Closed::Sent
+         }
+         None => crate::bufobj::Closed::BeforeUse,
+@@ -3867,6 +3996,9 @@ fn first_sends(
+ /// bytes, whichever threads make them. Upload memory is made with the lock
+ /// let go (`crate::staging`): the submitting thread waits for this lock.
+ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
++    if shadow.in_place {
++        return;
++    }
+     let mut made: Option<crate::staging::Made> = None;
+     loop {
+         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+@@ -4559,7 +4691,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             // buffer object: their bytes go up once, ahead of the next
+             // submission, queued before another thread can find the copy
+             // ([`first_sends`]).
+-            let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
++            let first = (copy.uploaded.is_some() && !copy.in_place) || (entry.taken && entry.upload && copy.taken);
+             let sends = if first && !no_memory {
+                 match first_sends(copy.len, &mut upload) {
+                     Ok(sends) => Some(sends),
+@@ -4658,14 +4790,32 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
+     filled
+ }
+ 
+-/// A mirrored copy of the title buffer `[start, start + len)`: a buffer in
+-/// the PC's memory of its size on 64 KiB (views ending in the buffer's last
+-/// 256 bytes fit; shaders write some buffers, so not upload memory), and,
+-/// for a big one with `cards`, a buffer in the card's memory that shaders
+-/// see, the one in the PC's memory then the CPU's side ([`card_for`]).
++/// Whether any active in-place loose window overlaps `[start, start + len)`.
++fn meets_loose(start: u64, len: u64) -> bool {
++    let end = start.saturating_add(len.max(1));
++    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
++    loose
++        .range((start.saturating_sub(WINDOW), 0)..(end, 0))
++        .any(|(k, s)| k.0 + k.1 > start && s.in_place)
++}
++
++/// A mirrored copy of the title buffer `[start, start + len)`: on UMA, wrapped
++/// directly in place over committed title memory (`OpenExistingHeapFromAddress`)
++/// when 4 KiB-aligned and non-overlapping; otherwise a buffer in the PC's
++/// memory of its size on 64 KiB, and, for a big one on discrete GPUs, a buffer
++/// in the card's memory that shaders see ([`card_for`]).
+ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
++    let host = host()?;
++    if !meets_loose(start, len)
++        && !crate::heapfeed::overlaps(start, len)
++        && let Some((buffer, heap, width)) = host.open_existing_buffer(start as usize, len as usize)
++    {
++        crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}, in place (UMA)"));
++        tracing::trace!(start = format_args!("{start:#x}"), len, width, "host copy: wrapped in place (UMA)");
++        return Some(Shadow::new_in_place(buffer, Some(heap), start, len, width, false));
++    }
+     let size = len.next_multiple_of(1 << 16);
+-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
++    let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+     let (buffer, card) = match card_for(size) {
+         Some(on_card) => {
+@@ -4874,33 +5024,64 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+             );
+         }
+     }
+-    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+-    let mapped = window_mapped_for(len);
+-    let is_mapped = mapped.is_some();
+-    let (buffer, data) = match mapped {
+-        Some(made) => made,
+-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
++    // Release `LOOSE` before checking `BUFFERS` or creating the host buffer so
++    // `BUFFERS` and `LOOSE` are never nested and creations do not stall lookups.
++    let touches_taken = crate::regions::touches_taken(start as usize, len as usize);
++    drop(map);
++    let can_in_place = !touches_taken
++        && !crate::heapfeed::overlaps(start, len)
++        && !meets_registered(start as usize, len as usize);
++    let host = host()?;
++    let shadow = if can_in_place
++        && let Some((buffer, heap, width)) = host.open_existing_buffer(start as usize, len as usize)
++    {
++        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, in place (UMA)"));
++        tracing::trace!(
++            start = format_args!("{start:#x}"),
++            len,
++            "host copy: of loose memory, wrapped in place (UMA)"
++        );
++        #[cfg(feature = "diagnostics")]
++        if crate::bufobj::counts_miss(address as usize) {
++            padded::window_made();
++        }
++        Arc::new(Shadow::new_in_place(buffer, Some(heap), start, len, width, true))
++    } else {
++        // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
++        let mapped = window_mapped_for(len);
++        let is_mapped = mapped.is_some();
++        let (buffer, data) = match mapped {
++            Some(made) => made,
++            None => host.shared_buffer(crate::hostmem::Pool::Copies, len)?,
++        };
++        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
++        // SAFETY: a live buffer.
++        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
++        tracing::trace!(
++            start = format_args!("{start:#x}"),
++            len,
++            "host copy: of loose memory, made"
++        );
++        #[cfg(feature = "diagnostics")]
++        if crate::bufobj::counts_miss(address as usize) {
++            padded::window_made();
++        }
++        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
++        shadow.window = true;
++        shadow.mapped = is_mapped;
++        Arc::new(shadow)
+     };
+-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+-    // SAFETY: a live buffer.
+-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+-    tracing::trace!(
+-        start = format_args!("{start:#x}"),
+-        len,
+-        "host copy: of loose memory, made"
+-    );
+-    #[cfg(feature = "diagnostics")]
+-    if crate::bufobj::counts_miss(address as usize) {
+-        padded::window_made();
+-    }
+-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+-    shadow.window = true;
+-    shadow.mapped = is_mapped;
+-    let shadow = Arc::new(shadow);
+-    note(&shadow);
+-    map.insert((start, len), shadow.clone());
+-    crate::descriptor::stage::changed(start, start + len);
+-    Some(shadow)
++    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
++    let winner = match map.entry((start, len)) {
++        std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
++        std::collections::btree_map::Entry::Vacant(e) => {
++            e.insert(shadow.clone());
++            crate::descriptor::stage::changed(start, start + len);
++            shadow
++        }
++    };
++    note(&winner);
++    Some(winner)
+ }
+ 
+ /// For device-removed reports: the copy of title memory whose host range
+@@ -5206,4 +5387,137 @@ mod grid_start_tests {
+     fn no_element_no_grid() {
+         assert_eq!(grid_start(100, 0, LEAD), None);
+     }
++
++    #[test]
++    fn page_step_covers_first_line_12_byte_views_without_lead() {
++        for offset in [30_032u64, 8_656u64] {
++            let from = super::grid_start_step(offset, 12, 0, 4096).expect("4 KiB line above start");
++            assert!(from > 0 && from <= offset && from % 4096 == 0);
++            assert_eq!((offset - from) % 12, 0);
++        }
++    }
++}
++
++#[cfg(test)]
++mod uma_hardware_tests {
++    use super::*;
++
++    /// End-to-end verification on a live UMA host (Apple Silicon Metal via
++    /// `victory-d3d12` + `VICTORY_D3D12_WRITABLE_ALIAS=1`):
++    /// 1. `mirrored()` wraps write-watched title RAM in place with zero copy.
++    /// 2. GPU copy into the in-place buffer lands directly in title RAM.
++    /// 3. `fed_copy()` wraps the graphics heap in place with zero upload and
++    ///    supports 12-byte `on_element` views in the first 64 KiB line.
++    /// 4. `cardmem::figures()` applies UMA RAM pressure capping.
++    #[test]
++    fn uma_zero_copy_shadow_and_fed_heap_work_end_to_end() {
++        use windows::Win32::Graphics::Direct3D12::*;
++        use windows::core::Interface;
++        use windows_sys::Win32::System::Memory::{
++            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
++        };
++
++        let Some(h) = crate::host::host() else {
++            eprintln!("no host GPU available: skipped");
++            return;
++        };
++        if !h.is_uma() || !h.open_existing_heap_supported() {
++            eprintln!("host GPU is not UMA with OpenExistingHeapFromAddress: skipped");
++            return;
++        }
++
++        // Verify Rosetta 2 detection on macOS Wine.
++        assert!(crate::watch::rosetta(), "expected Rosetta 2 / Darwin Wine host");
++
++        // 1. Plain read-write title memory (as `XMemVirtualAlloc` now allocates
++        // under Rosetta 2 with `!fault_tracking()`) wrapped in place by `mirrored()`.
++        const LEN: usize = 256 << 10;
++        // SAFETY: standalone committed allocation freed at end of test.
++        let title_ptr = unsafe {
++            VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
++        } as *mut u8;
++        assert!(!title_ptr.is_null());
++
++        // Write sentinel on CPU before wrapping.
++        // SAFETY: within our `LEN`-byte allocation.
++        unsafe {
++            title_ptr.cast::<u32>().write(0xCAFE_BABE);
++            title_ptr.add(4096).cast::<u32>().write(0x1111_2222);
++        }
++
++        let shadow = mirrored(title_ptr as u64, LEN as u64).expect("mirrored shadow");
++        assert!(shadow.is_in_place(), "expected zero-copy UMA in-place shadow");
++        assert!(shadow.only_held());
++        assert!(shadow.writes_stay());
++        assert!(!shadow.carded());
++        assert!(!shadow.owned());
++
++        // 2. Real GPU CopyBufferRegion into the in-place shadow writes directly
++        // into the title's write-watched RAM pages (requires WRITABLE_ALIAS=1).
++        let (src_buf, src_ptr) = h.shared_buffer(crate::hostmem::Pool::Upload, 4096).expect("src buffer");
++        // SAFETY: within the 4096-byte mapped shared buffer.
++        unsafe {
++            src_ptr.cast::<u32>().write(0xDEAD_BEEF);
++            src_ptr.add(4).cast::<u32>().write(0x55AA_33CC);
++
++            let alloc: ID3D12CommandAllocator = h
++                .device
++                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
++                .unwrap();
++            let list: ID3D12GraphicsCommandList = h
++                .device
++                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
++                .unwrap();
++            list.CopyBufferRegion(&shadow.buffer, 4096, &src_buf, 0, 8);
++            list.Close().unwrap();
++
++            let queue: ID3D12CommandQueue = h
++                .device
++                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++                    ..Default::default()
++                })
++                .unwrap();
++            let fence: ID3D12Fence = h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            let cmd: ID3D12CommandList = list.cast().unwrap();
++            queue.ExecuteCommandLists(&[Some(cmd)]);
++            queue.Signal(&fence, 1).unwrap();
++            fence
++                .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
++                .unwrap();
++
++            // CPU reads GPU writes directly out of title memory with zero copy-back!
++            assert_eq!(title_ptr.cast::<u32>().read(), 0xCAFE_BABE);
++            assert_eq!(title_ptr.add(4096).cast::<u32>().read(), 0xDEAD_BEEF);
++            assert_eq!(title_ptr.add(4100).cast::<u32>().read(), 0x55AA_33CC);
++        }
++        drop(src_buf);
++        drop(shadow);
++
++        // 3. `fed_copy` wraps the graphics heap in place with zero initial upload
++        // and supports 12-byte `on_element` views in the first 64 KiB line.
++        let fed = Arc::new(Shadow::fed_copy(title_ptr as u64, LEN as u64).expect("fed shadow"));
++        assert!(fed.is_in_place(), "expected zero-copy UMA in-place fed heap");
++        assert!(fed.fed());
++        assert!(fed.writes_stay());
++        assert!(crate::heapfeed::fill(&fed), "heapfeed::fill must succeed without staging");
++        assert!(!crate::heapfeed::queued(), "in-place fed heap must queue zero staging copies");
++        assert!(!crate::heapfeed::on(), "in-place fed heap must silence feed announcement hooks");
++        for offset in [8_656u64, 30_032u64, 150_000u64] {
++            let (view_buf, at, bytes) = fed
++                .on_element(title_ptr as u64 + offset, 12)
++                .unwrap_or_else(|| panic!("on_element failed for offset {offset}"));
++            assert_eq!(at % 12, 0, "view offset {at} not aligned to 12-byte element");
++            assert!(bytes > at);
++            drop(view_buf);
++        }
++        drop(fed);
++
++        // 4. `cardmem::figures()` on UMA reports valid budget capped by host RAM.
++        let figs = crate::cardmem::figures().expect("cardmem figures on UMA");
++        assert!(figs.budget > 0 && figs.budget <= figs.system);
++
++        // SAFETY: `title_ptr` came from `VirtualAlloc`.
++        unsafe { VirtualFree(title_ptr.cast(), 0, MEM_RELEASE) };
++    }
+ }
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index a8babf8365f9a939d4b5d625012ef2f3310989f1..6d297c1ace89326d1f4ecfd06fcde9a715aa5b1e 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -265,6 +265,11 @@ pub(crate) fn whole(class: Class) {
+     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
+ }
+ 
++/// Whether the host supports reserved buffers for [`Class::Geometry`].
++pub(crate) fn geometry_supported() -> bool {
++    crate::host::host().is_some_and(|h| tier(&h.device) >= Class::Geometry.tier())
++}
++
+ impl Sparse {
+     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
+     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
+diff --git a/crates/larp-gpu/src/watch.rs b/crates/larp-gpu/src/watch.rs
+index 1b0a9713b28c156a475b99671b4f61f25c6a8590..1e37ca3fac203fbc1b20d693aa4ce7201f7b311f 100644
+--- a/crates/larp-gpu/src/watch.rs
++++ b/crates/larp-gpu/src/watch.rs
+@@ -20,6 +20,57 @@ use std::collections::{BTreeMap, BTreeSet};
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Mutex, RwLock};
+ 
++/// Whether x86-64 code here runs under Rosetta 2 (Wine on macOS Darwin).
++pub fn rosetta() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        use std::ffi::{CStr, c_char};
++        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
++        type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
++        // SAFETY: `ntdll.dll` is always loaded and both names are NUL-terminated.
++        unsafe {
++            let Some(f) = GetProcAddress(
++                GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
++                c"wine_get_host_version".as_ptr().cast(),
++            ) else {
++                return false;
++            };
++            let f: HostVersion = std::mem::transmute(f);
++            let (mut sysname, mut release) = (std::ptr::null(), std::ptr::null());
++            f(&mut sysname, &mut release);
++            !sysname.is_null() && CStr::from_ptr(sysname) == c"Darwin"
++        }
++    })
++}
++
++/// Whether title memory uses write-watch (`MEM_WRITE_WATCH`) and read-only
++/// guard faults (`VirtualProtect(PAGE_READONLY)`).
++///
++/// Under Rosetta 2 on macOS, Wine emulates `MEM_WRITE_WATCH` with read-only
++/// page faults: Rosetta cannot resume certain AVX/masked stores after a
++/// synchronous protection fault (hanging the process), and partial writes
++/// split XNU VM entries across mixed RW/RO protections, preventing Metal
++/// `newBufferWithBytesNoCopy` from wrapping title memory in place.
++/// Defaults to `false` under Rosetta 2 (where UMA zero-copy replaces write
++/// tracking) and `true` on Windows/Linux. Override with `LARP_FAULT_TRACKING=1/0`.
++pub fn fault_tracking() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = match std::env::var("LARP_FAULT_TRACKING").ok().as_deref() {
++            Some("1") => true,
++            Some("0") => false,
++            _ => cfg!(test) || !rosetta(),
++        };
++        if !on {
++            tracing::info!(
++                rosetta = rosetta(),
++                "write-watch and guard fault tracking disabled (LARP_FAULT_TRACKING=1 to force)"
++            );
++        }
++        on
++    })
++}
++
+ /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
+ /// 4 KiB pages fold into it). Finer units made the checks of the world's
+ /// big buffers cost more than the copies they saved.
+@@ -78,7 +129,7 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
+ /// 456 ms, in one run). Ranges that are not write-watched, or lie alone, are
+ /// left to `writes`.
+ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+-    if kept() {
++    if !fault_tracking() || kept() {
+         return;
+     }
+     let _zone = larp_tracy::zone!("write watch: ask ahead");
+@@ -272,6 +323,9 @@ pub(crate) fn ask_ahead_done() {
+ /// writes into title memory while preparing are told to the journal
+ /// ([`wrote`]) or end the asking ([`ask_once_end`]).
+ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
++    if !fault_tracking() {
++        return;
++    }
+     let _zone = larp_tracy::zone!("write watch: one asking");
+     ask_once_end();
+     ask_ahead(ranges);
+@@ -432,6 +486,9 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
+ /// kernel just reported. `None` if the memory is neither write-watched nor
+ /// view memory, which is guarded.
+ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
++    if !fault_tracking() {
++        return None;
++    }
+     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
+     use windows_sys::Win32::System::Memory::GetWriteWatch;
+     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+diff --git a/crates/larp-hle/src/modules/xmem.rs b/crates/larp-hle/src/modules/xmem.rs
+index 643a2545323b2c48c13e2ed535201f696df6b2cd..026450cccaec81a6f024e61ac0e157a5caeada15 100644
+--- a/crates/larp-hle/src/modules/xmem.rs
++++ b/crates/larp-hle/src/modules/xmem.rs
+@@ -189,8 +189,11 @@ pub extern "system" fn XMemVirtualAlloc(
+         kind |= MEM_RESERVE;
+         // The GPU side copies only the pages the title wrote since its last
+         // copy (`larp_gpu`, decision 0007); placeholders cannot be
+-        // watched (their physical-page views are copied whole).
+-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
++        // watched (their physical-page views are copied whole). Nor under
++        // Rosetta 2 on macOS (`!larp_gpu::fault_tracking()`), where Wine's
++        // write-watch faults break Rosetta resume and split VM entries for
++        // UMA zero-copy `OpenExistingHeapFromAddress`.
++        if kind & MEM_RESERVE_PLACEHOLDER == 0 && larp_gpu::fault_tracking() {
+             kind |= MEM_WRITE_WATCH;
+         }
+     }
