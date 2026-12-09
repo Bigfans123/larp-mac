@@ -14,7 +14,7 @@ need your own lawfully obtained copy of the game. It is not affiliated with or e
 developer or publisher, Microsoft, Apple, or any project named below.
 
 > **Status: experimental.** Developed and tested on one machine: Apple M6, 16 GB, macOS 27. It runs the
-> title's world with hardware ray tracing, at about 17 fps in the scene we measure. See [Performance](#performance).
+> title's world with hardware ray tracing, at about 16-19 fps rendered and 32-38 fps on screen with 2x frame generation. See [Performance](#performance).
 
 ---
 
@@ -134,20 +134,26 @@ The defaults are in [`run-larp-metal.sh`](run-larp-metal.sh). larp's own variabl
 
 ## Performance
 
-All numbers are from one Apple M6 with 16 GB.
+Measured in real play sessions on an Apple M6 with 16 GB: Series S mode, hardware ray tracing on, MetalFX
+upscaling in performance mode (half the output width and height), MetalFX 2x frame generation, and textures one level down.
 
-**In the title**, at a fixed scene with ray tracing, the median is about 17 fps. 95% of frames take less than about 91 ms.
+| Session (2026) | Output | Rendered fps | On-screen fps, with 2x frame generation |
+|---|---|---:|---:|
+| Dec 8, 15:42 | 1080p | 16 (9–18) | **32** (21–37) |
+| Dec 8, 21:52 | 1080p | 19 (9–20) | **38** (15–41) |
+| Dec 8, 21:58 | 936p | 18 (5–22) | **36** (6–43) |
+| Dec 9, 09:58 | 936p | 17 (4–23) | **35** (8–45) |
 
-**Synthetic benchmarks** ([full report](bench-report.md), `bench-m6.sh`) compare an early version of
-the patches with a later one, not with upstream. They predate the latest patches.
+Each figure is the median of roughly 5-second log windows in the game world. The range in parentheses is the
+10th to 90th percentile, and includes loading and stalls. Scenes differ between sessions, so the rows do not
+compare versions or resolutions.
 
-| Test | Before | After |
-|---|---:|---:|
-| 1080p, many render passes | 84 fps | 120 fps (display limit) |
-| 1080p GPU throughput, uncapped, with MetalFX and 2x interpolation | 200 fps | 304 fps |
-| Memory footprint after idle reclaim | 886 MB | 544 MB |
-| Peak memory footprint | 896 MB | 1196 MB (worse) |
-| Allocating and freeing 64 MiB pools | 81 ms | 308 ms (worse) |
+- Only the last session runs the current patches. Other builds ran on the Mac in its final minutes; before them, the medians were 19 rendered and 38 on screen.
+- Frame generation makes motion smoother, but the controls respond at the rendered rate.
+- Pauses of a second or more still happen.
+
+There is also a [synthetic benchmark](bench-report.md) (`bench-m6.sh`) of individual parts. It compares two
+versions of the patches, predates the latest ones, and does not reflect frame rates in the game.
 
 ---
 
