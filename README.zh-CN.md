@@ -10,6 +10,8 @@
 
 > **状态：实验性。** 只在一台机器上开发和测试过：Apple M6、16 GB、macOS 27。可以开着硬件光追进入游戏世界，渲染约 16–19 fps，开 2 倍插帧后上屏约 32–38 fps，见[性能](#性能)。
 
+<p align="center"><img src="docs/images/launcher-zh-CN.png" width="820" alt="larp-mac 启动器：游戏目录、主机型号、构建版本和预设"></p>
+
 ---
 
 ## 与其他项目的关系
@@ -59,7 +61,7 @@ larp-mac 是以下三个项目的独立、非官方下游，不是其中任何�
 
 需要 Apple Silicon Mac、Xcode Command Line Tools、Rosetta 2 和大约 60 GB 可用空间。所有内容都留在本文件夹内，只有 VIne 构建所需的一个链接位于 `~/Library/Caches/victory-macos`。
 
-> 以下步骤按我们现有的可用环境整理。获取源码这一步已从零测试过，在全新 Mac 上的完整构建还没有。
+> `setup-sources.sh` 和首次运行 `build-engine.sh` 已在全新克隆里测试通过（工具链为事先装好的）。脚本整理之后，还没有重新构建过 Wine，也没有在全新 Mac 上走完整个流程。
 
 **1. 源码。** 按上表的提交克隆 larp 和 VIne，打上补丁并校验结果。
 

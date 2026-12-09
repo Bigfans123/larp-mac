@@ -150,14 +150,22 @@ class CardView: NSView {
     var border: NSColor = .clear { didSet { needsDisplay = true } }
     var borderWidth: CGFloat = 0.5 { didSet { needsDisplay = true } }
 
+    private let radius: CGFloat
+
     init(radius: CGFloat = 12) {
+        self.radius = radius
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = radius
         layer?.cornerCurve = .continuous
         translatesAutoresizingMaskIntoConstraints = false
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// A radius above half the height (pills) can leave the layer undrawn, so it is capped.
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = min(radius, min(bounds.width, bounds.height) / 2)
+    }
 
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {

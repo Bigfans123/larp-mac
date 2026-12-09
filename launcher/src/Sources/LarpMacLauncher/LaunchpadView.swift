@@ -20,8 +20,8 @@ final class LaunchpadViewBuilder {
         // 2. Game & Build Selection
         rootStack.addArrangedSubview(sectionHeader(
             L10n.t("游戏路径与运行目标", "Game Paths & Target Runtime", lang: lang),
-            subtitle: L10n.t("仅加载您本地合法拥有的游戏目录与可执行文件；配置实时保存至外置盘 config.json。",
-                             "Select your own legally owned local game directory and executable; saved automatically to external disk config.json.", lang: lang)
+            subtitle: L10n.t("仅加载您本地合法拥有的游戏目录与可执行文件；配置实时保存至 launcher/config.json。",
+                             "Select your own legally owned local game directory and executable; saved automatically to launcher/config.json.", lang: lang)
         ))
 
         let gameCard = buildGameSelectionList(state: state)
@@ -128,8 +128,13 @@ final class LaunchpadViewBuilder {
         ctaStack.alignment = .trailing
         ctaStack.spacing = 8
 
+        // The text column takes the spare width, which keeps the buttons at the right edge.
+        infoStack.setHuggingPriority(.init(1), for: .horizontal)
+        ctaStack.setHuggingPriority(.required, for: .horizontal)
+
         let row = NSStackView(views: [iconBox, infoStack, ctaStack])
         row.orientation = .horizontal
+        row.distribution = .fill
         row.alignment = .centerY
         row.spacing = 16
 

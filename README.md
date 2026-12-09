@@ -16,6 +16,8 @@ developer or publisher, Microsoft, Apple, or any project named below.
 > **Status: experimental.** Developed and tested on one machine: Apple M6, 16 GB, macOS 27. It runs the
 > title's world with hardware ray tracing, at about 16-19 fps rendered and 32-38 fps on screen with 2x frame generation. See [Performance](#performance).
 
+<p align="center"><img src="docs/images/launcher-en.png" width="820" alt="The larp-mac launcher: game folder, console model, build and presets"></p>
+
 ---
 
 ## How This Relates to Other Projects
@@ -70,8 +72,8 @@ upstream's, stays plain to see.
 You need an Apple Silicon Mac, Xcode Command Line Tools, Rosetta 2, and roughly 60 GB of free space.
 Everything stays inside this folder, except a link VIne's build needs at `~/Library/Caches/victory-macos`.
 
-> These steps are written from our working setup. The source step is tested from scratch;
-> a full build on a clean Mac is not yet.
+> `setup-sources.sh` and the first `build-engine.sh` are tested from a fresh clone, with toolchains already
+> installed. The Wine build and a full setup on a clean Mac have not been repeated since the scripts were reorganized.
 
 **1. Sources.** Clones larp and VIne at the commits above, applies the patches, and verifies the result.
 
