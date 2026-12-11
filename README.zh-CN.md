@@ -112,7 +112,7 @@ rustup toolchain install 1.98.1 --profile minimal -t x86_64-pc-windows-gnullvm -
 
 | 选项或变量 | 作用 |
 |---|---|
-| `--official` | 改用原版 larp v1.2.3，便于对比 |
+| `--official` | 改用原版 larp v1.2.3，便于对比。在 Rosetta 下无法启动，见[已知问题](#已知问题) |
 | `--boost` | 优先帧率和低内存占用，牺牲画质 |
 | `VICTORY_D3D12_RT=0` | 关闭硬件光追 |
 | `LARP_UPSCALER`、`LARP_UPSCALER_SCALE` | 超分方式（`metalfx`、`off` 等）及质量档位 |
@@ -132,18 +132,32 @@ rustup toolchain install 1.98.1 --profile minimal -t x86_64-pc-windows-gnullvm -
 |---|---|---:|---:|
 | 12 月 8 日 15:42 | 1080p | 16 (9–18) | **32** (21–37) |
 | 12 月 8 日 21:52 | 1080p | 19 (9–20) | **38** (15–41) |
-| 12 月 8 日 21:58 | 936p | 18 (5–22) | **36** (6–43) |
+| 12 月 8 日 21:58 | 936p | 18 (6–22) | **36** (11–42) |
 | 12 月 9 日 09:58 | 936p | 17 (4–23) | **35** (8–45) |
-| 12 月 11 日 11:13 | 936p | 20 (8–23) | **41** (18–45) |
+| 12 月 11 日 11:13 | 936p | 21 (18–22) | **43** (37–45) |
 
-每个数字都是进入游戏世界后，日志中约 5 秒一段的帧率的中位数；括号内是第 10 到第 90 百分位，包含加载和卡顿。各次会话的场景不同，不能用来横向比较版本或分辨率。
+每个数字都是进入游戏世界后，日志中约 5 秒一段的帧率的中位数；括号内是第 10 到第 90 百分位，包含加载和卡顿；GPU 超时之后的窗口不计入（见[已知问题](#已知问题)）。各次会话的场景不同，不能用来横向比较版本或分辨率。
 
 - 只有最后一次用的是当前补丁（含 VODKA 移植），之前几次用的是补丁 `0001` 到 `0011`。
-- 最后一次里，GPU 在大部分时间都处于忙碌状态：十个窗口里有九个在 83% 以上，之前是 30–50%。larp 每帧准备工作的 CPU 耗时变化不大（中位数约 6 ms），所以低谷的改善比中位数明显。
+- 最后一次里，GPU 在大部分时间都处于忙碌状态：十个窗口里有九个在 83% 以上，之前是 30–50%。larp 每帧准备工作的 CPU 耗时变化不大（中位数约 5 ms）。
 - 插帧让画面更流畅，但操作响应仍取决于渲染帧率。
 - 仍会出现一秒以上的停顿。
+- 五次会话中有两次以 GPU 超时告终，分别在游玩六分钟和三分钟后。
 
 另有一份针对各个模块的[合成基准](bench-report.md)（`bench-m6.sh`）。它对比的是补丁的两个版本，不含最新补丁，也不代表游戏内帧率。
+
+---
+
+## 已知问题
+
+集中记录在 [issue #1](https://github.com/Bigfans123/larp-mac/issues/1)，欢迎 M6 以外机型的反馈。
+
+- **部分机型游戏画面全白或发灰**（M5 Max 上出现；过场动画和 HUD 正常）。`run-larp-metal.sh` 设置了 `VICTORY_D3D12_DISPATCH_BARRIERS=d3d12`，只要命令列表里两个计算派发之间没有屏障，就允许它们重叠执行。这样更快，但游戏似乎依赖这种方式保证不了的执行顺序。绕过办法：设为 `VICTORY_D3D12_DISPATCH_BARRIERS=all`（VIne 自己的默认值），帧率会明显下降。
+- **GPU 超时。** macOS 报告 GPU 超时后会忽略之后所有 GPU 任务：画面冻结，声音照常，只能重启游戏。M6 上也会发生。M5 Max 上用 MetalFX 时域超分每次都会超时，改用空间超分（`LARP_UPSCALER=metalfx-spatial`）则没有。
+- **`--official` 在 Mac 上无法启动。** 原版 larp 让 Wine 用缺页异常追踪对游戏内存的写入，而 Rosetta 2 在这种异常之后无法恢复某些 AVX 掩码存储（`unexpectedly need to EmulateForward on a synchronous exception`）。补丁 `0001` 在 Rosetta 下关掉了这种追踪。
+- `VICTORY_MSC_FAST_IR` 设为 `1` 以外的值，会在 Metal 着色器转换时崩溃（`Unhandled LLVM type for getMinMaxConstants`）。
+- 每次启动都会出现 `pipeline warm manifest: not saved`；VIne 也没有实现 `GetCachedBlob`，所以 larp 自己的管线 blob 缓存始终为空。`cache/` 下的 Metal 管线归档是正常的，覆盖之前实际用到的管线。
+- 用低于 macOS 26 的 SDK 编译启动器时，液态玻璃面板会退化为模糊背景。
 
 ---
 

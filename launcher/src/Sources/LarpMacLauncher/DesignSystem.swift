@@ -114,7 +114,11 @@ final class GlassChromeView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
 
+        // NSGlassEffectView and borderShape need the macOS 26 SDK (AppKit 2600+); older SDKs build the fallback only.
+        var usedGlass = false
+        #if canImport(AppKit, _version: 2600)
         if #available(macOS 26.0, *) {
+            usedGlass = true
             let glass = NSGlassEffectView()
             glass.style = .regular
             glass.cornerRadius = cornerRadius
@@ -123,7 +127,9 @@ final class GlassChromeView: NSView {
             glass.contentView = contentContainer
             addSubview(glass)
             pin(glass, to: self)
-        } else {
+        }
+        #endif
+        if !usedGlass {
             let blur = NSVisualEffectView()
             blur.material = .hudWindow
             blur.blendingMode = .withinWindow
@@ -365,7 +371,9 @@ func prominentButton(_ title: String, symbol: String? = nil, tint: NSColor = .co
             .withSymbolConfiguration(.init(pointSize: 12.5, weight: .semibold))
         button.imagePosition = .imageLeading
     }
+    #if canImport(AppKit, _version: 2600)
     if #available(macOS 26.0, *) { button.borderShape = .capsule }
+    #endif
     button.setContentCompressionResistancePriority(.required, for: .horizontal)
     return button
 }
@@ -379,7 +387,9 @@ func capsuleButton(_ title: String, symbol: String? = nil, size: NSControl.Contr
             .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
         button.imagePosition = .imageLeading
     }
+    #if canImport(AppKit, _version: 2600)
     if #available(macOS 26.0, *) { button.borderShape = .capsule }
+    #endif
     button.setContentCompressionResistancePriority(.required, for: .horizontal)
     return button
 }

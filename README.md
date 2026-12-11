@@ -125,7 +125,7 @@ The first start compiles shaders and takes several minutes; later ones reuse the
 
 | Option or variable | Effect |
 |---|---|
-| `--official` | Runs the stock larp v1.2.3 instead of the patched build, to compare |
+| `--official` | Runs the stock larp v1.2.3 instead of the patched build, to compare. It does not start under Rosetta; see [Known issues](#known-issues) |
 | `--boost` | Favors frame rate and low memory over picture quality |
 | `VICTORY_D3D12_RT=0` | Turns hardware ray tracing off |
 | `LARP_UPSCALER`, `LARP_UPSCALER_SCALE` | Upscaler (`metalfx`, `off`, ...) and its quality |
@@ -147,21 +147,35 @@ upscaling in performance mode (half the output width and height), MetalFX 2x fra
 |---|---|---:|---:|
 | Dec 8, 15:42 | 1080p | 16 (9–18) | **32** (21–37) |
 | Dec 8, 21:52 | 1080p | 19 (9–20) | **38** (15–41) |
-| Dec 8, 21:58 | 936p | 18 (5–22) | **36** (6–43) |
+| Dec 8, 21:58 | 936p | 18 (6–22) | **36** (11–42) |
 | Dec 9, 09:58 | 936p | 17 (4–23) | **35** (8–45) |
-| Dec 11, 11:13 | 936p | 20 (8–23) | **41** (18–45) |
+| Dec 11, 11:13 | 936p | 21 (18–22) | **43** (37–45) |
 
 Each figure is the median of roughly 5-second log windows in the game world. The range in parentheses is the
-10th to 90th percentile, and includes loading and stalls. Scenes differ between sessions, so the rows do not
+10th to 90th percentile, and includes loading and stalls. Windows after a GPU timeout are left out (see [Known issues](#known-issues)). Scenes differ between sessions, so the rows do not
 compare versions or resolutions.
 
 - Only the last session runs the current patches, with the VODKA port. The earlier ones ran patches `0001` to `0011`.
-- In the last session the GPU was busy for most of each frame: 83% or more in nine windows out of ten, against 30–50% before. The CPU time larp spends preparing each frame changed little (median about 6 ms), so the lows improved more than the median.
+- In the last session the GPU was busy for most of each frame: 83% or more in nine windows out of ten, against 30–50% before. The CPU time larp spends preparing each frame changed little (median about 5 ms).
 - Frame generation makes motion smoother, but the controls respond at the rendered rate.
 - Pauses of a second or more still happen.
+- Two of the five sessions ended in a GPU timeout, after six and three minutes of play.
 
 There is also a [synthetic benchmark](bench-report.md) (`bench-m6.sh`) of individual parts. It compares two
 versions of the patches, predates the latest ones, and does not reflect frame rates in the game.
+
+---
+
+## Known issues
+
+Tracked in [issue #1](https://github.com/Bigfans123/larp-mac/issues/1). Reports from Macs other than the M6 are welcome.
+
+- **White or grey game picture on some Macs** (seen on an M5 Max; cutscenes and the HUD are fine). `run-larp-metal.sh` sets `VICTORY_D3D12_DISPATCH_BARRIERS=d3d12`, which lets compute dispatches overlap wherever the title's command lists have no barrier between them. That is faster, but the title seems to rely on ordering that this does not keep. Workaround: `VICTORY_D3D12_DISPATCH_BARRIERS=all`, VIne's own default. It costs a lot of frame rate.
+- **GPU timeouts.** After macOS reports a GPU timeout, it ignores all further GPU work: the picture freezes while sound goes on, and the game has to be restarted. This happens on the M6 too. On the M5 Max it happened every time with the temporal MetalFX scaler; the spatial scaler (`LARP_UPSCALER=metalfx-spatial`) avoided it there.
+- **`--official` does not start on a Mac.** Stock larp lets Wine track writes to title memory with page faults, and Rosetta 2 cannot resume some AVX masked stores after such a fault (`unexpectedly need to EmulateForward on a synchronous exception`). Patch `0001` turns that tracking off under Rosetta.
+- `VICTORY_MSC_FAST_IR` values other than `1` crash in Metal shader conversion (`Unhandled LLVM type for getMinMaxConstants`).
+- `pipeline warm manifest: not saved` appears on every start, and VIne does not implement `GetCachedBlob`, so larp's own pipeline blob cache stays empty. Metal's pipeline archives under `cache/` work, and cover pipelines that earlier runs actually used.
+- Building the launcher with an SDK older than macOS 26 falls back to blurred panels in place of Liquid Glass.
 
 ---
 
