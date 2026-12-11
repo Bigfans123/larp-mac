@@ -22,13 +22,14 @@ developer or publisher, Microsoft, Apple, or any project named below.
 
 ## How This Relates to Other Projects
 
-larp-mac is an independent, unofficial downstream of three projects. It is not a release of any of them:
-please report problems with larp-mac here, not to them.
+larp-mac is an independent, unofficial downstream of the projects below. It is not a release of any of
+them: please report problems with larp-mac here, not to them.
 
 | Project | What it is | What larp-mac does with it | License |
 |---|---|---|---|
-| **[larpcity/larp](https://github.com/larpcity/larp)** (LarpCity) | The compatibility layer itself | **Base.** v1.2.3 (`eb85fe3`) plus [11 patches](patches/larp) | GPL-3.0-or-later |
+| **[larpcity/larp](https://github.com/larpcity/larp)** (LarpCity) | The compatibility layer itself | **Base.** v1.2.3 (`eb85fe3`) plus [12 patches](patches/larp) | GPL-3.0-or-later |
 | **[EleshVaishnav/VIne](https://github.com/EleshVaishnav/VIne)** | Direct3D 12 on Metal, and the CrossOver Wine build | **Base.** Commit `3f07583` plus [9 patches](patches/VIne) | GPL-3.0 |
+| **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (VODKA) | Another downstream of larp, for Windows PCs | **Source of ported code.** Work from v0.5.4 is adapted in larp patch `0012` | GPL-3.0 |
 | **[virtual-67/Virtual](https://github.com/virtual-67/Virtual)** | A native macOS launcher for Windows programs | **The launcher derives from it** (v0.9.9, `f29f9f2`); [details](launcher/src/UPSTREAM_NOTICE.md) | LGPL-2.1-or-later |
 
 ```text
@@ -41,8 +42,8 @@ please report problems with larp-mac here, not to them.
 ```
 
 **Not all of the patches are our own work.** Four of the larp patches bring in fixes and optimizations
-that larp's contributors made after v1.2.3. They are listed with their authors in
-**[docs/upstream-ports.md](docs/upstream-ports.md)**. Code ported from elsewhere is under [Credits](#credits).
+that larp's contributors made after v1.2.3, and patch `0012` adapts CPU, audio and stability work from
+VODKA. Both are listed with their authors in **[docs/upstream-ports.md](docs/upstream-ports.md)**. Code ported from elsewhere is under [Credits](#credits).
 
 We keep patches rather than copies of the two source trees, so that what is changed here, and what is
 upstream's, stays plain to see.
@@ -57,6 +58,7 @@ upstream's, stays plain to see.
 - Fixes for shader translation on Apple GPUs (mesh shader limits, denormals, image size queries) and for Wine's HLSL compiler.
 - A stand-in for ray-traced ambient light when hardware ray tracing is off (ported from VIne).
 - Concurrent DirectStorage reads that also work on Wine's `Z:` drive, and the [changes ported from upstream](docs/upstream-ports.md).
+- From VODKA: shorter CPU paths for recording and submitting command lists, asynchronous audio work, a load-time replacement for an AMD-only instruction (CLZERO) that Rosetta would otherwise trap on, and live draw distance and crowd and traffic density settings for the known game build.
 
 **VIne**
 - The Direct3D 12 interfaces larp needs, including Enhanced Barriers.
@@ -128,6 +130,8 @@ The first start compiles shaders and takes several minutes; later ones reuse the
 | `VICTORY_D3D12_RT=0` | Turns hardware ray tracing off |
 | `LARP_UPSCALER`, `LARP_UPSCALER_SCALE` | Upscaler (`metalfx`, `off`, ...) and its quality |
 | `LARP_FRAME_GENERATOR`, `LARP_FRAME_GENERATION` | Frame generation (`metalfx`) and its factor (`2x`) |
+| `LARP_DRAW_SCALE`, `LARP_CROWD_DENSITY`, `LARP_TRAFFIC_DENSITY` | Draw distance and density, as percentages (default 100); also in larp's in-game settings |
+| `LARP_PATCH_CLZERO=0` | Keeps trapping and emulating CLZERO instead of patching it at load time |
 
 The defaults are in [`run-larp-metal.sh`](run-larp-metal.sh). larp's own variables are described in
 [its documentation](https://github.com/larpcity/larp/blob/main/docs/environment-variables.md).
@@ -145,12 +149,14 @@ upscaling in performance mode (half the output width and height), MetalFX 2x fra
 | Dec 8, 21:52 | 1080p | 19 (9–20) | **38** (15–41) |
 | Dec 8, 21:58 | 936p | 18 (5–22) | **36** (6–43) |
 | Dec 9, 09:58 | 936p | 17 (4–23) | **35** (8–45) |
+| Dec 11, 11:13 | 936p | 20 (8–23) | **41** (18–45) |
 
 Each figure is the median of roughly 5-second log windows in the game world. The range in parentheses is the
 10th to 90th percentile, and includes loading and stalls. Scenes differ between sessions, so the rows do not
 compare versions or resolutions.
 
-- Only the last session runs the current patches. Other builds ran on the Mac in its final minutes; before them, the medians were 19 rendered and 38 on screen.
+- Only the last session runs the current patches, with the VODKA port. The earlier ones ran patches `0001` to `0011`.
+- In the last session the GPU was busy for most of each frame: 83% or more in nine windows out of ten, against 30–50% before. The CPU time larp spends preparing each frame changed little (median about 6 ms), so the lows improved more than the median.
 - Frame generation makes motion smoother, but the controls respond at the rendered rate.
 - Pauses of a second or more still happen.
 
@@ -179,6 +185,7 @@ versions of the patches, predates the latest ones, and does not reflect frame ra
 - **larp / LarpCity** and [its contributors](https://github.com/larpcity/larp#credits-contributors--license), and **CNF**, whose original `larp` it started from.
 - **VIctory** by Marvisak and contributors, the project larp is a modified version of.
 - **VIne** by Elesh Vaishnav and contributors. The ambient light stand-ins and mesh shader sizing in our larp patches are ported from it; VIne's are in turn from **Belobug**'s fork and **avatarmanz**'s screen-space estimator.
+- **VODKA** by skuza-oss, the source of patch `0012`, which also carries Gimzzy's send preparation work.
 - **Virtual** by Daniel Özdek.
 - **ReVIctory** (staticman256), **Victory-xmem** and **CNF-Larp**: parts of the changes ported from upstream larp come from these.
 - **[Darner](https://github.com/tyr0nsur/Darner)** and **XCL**, which larp builds on or refers to.

@@ -7,7 +7,7 @@ source "${0:A:h}/env.sh"
 
 # name  url  upstream commit  branch  tree after all patches  patch that ends the benchmark baseline
 SOURCES=(
-  "larp https://github.com/larpcity/larp.git eb85fe362f24b4c7379e20e68ad657e33910d0b6 macos-uma a64bcbeaf899ce4ecc90a41d96fbd635695efeb5 0001"
+  "larp https://github.com/larpcity/larp.git eb85fe362f24b4c7379e20e68ad657e33910d0b6 macos-uma 7d5fe1ac43b10a693b56bbaab350d081ccdbb512 0001"
   "VIne https://github.com/EleshVaishnav/VIne.git 3f075833971e4d3c0691432fceb29cb2339d43c9 larp-enhanced-barriers df09d52da6609984cd846898bda8cfeb582ffc9a 0002"
 )
 

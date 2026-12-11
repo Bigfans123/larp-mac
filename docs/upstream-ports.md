@@ -1,4 +1,6 @@
-# Changes ported from upstream larp
+# Changes ported from upstream larp and VODKA
+
+## Upstream larp
 
 Patches `0007`, `0008`, `0009` and `0011` in [`patches/larp`](../patches/larp) carry changes that
 [larpcity/larp](https://github.com/larpcity/larp) made after v1.2.3. They were cherry-picked as
@@ -74,3 +76,37 @@ item ported without a number; upstream's history is the authority.
 |  | [`adeaab5`](https://github.com/larpcity/larp/commit/adeaab51ddad62aedc5e7986df6c4bee81237954) | jfm1894 | fix(gpu/draw): build a table's list whole when the list before is short of records |
 |  | [`fab4a9d`](https://github.com/larpcity/larp/commit/fab4a9d7075bf4a44bd4f47987697f9efc361297) | amazedturnip | fix(gpu): bound rectangles() vertex range in u64 |
 |  | [`fe21e45`](https://github.com/larpcity/larp/commit/fe21e45c26159c16ba22befc151ea59c7ca0d318) | jfm1894 | fix(gpu/draw): build a table's list whole when the list before has words or places of another size |
+
+
+## VODKA
+
+Patch `0012` in [`patches/larp`](../patches/larp) carries work selected from
+[skuza-oss/vodka](https://github.com/skuza-oss/vodka) (VODKA), a downstream of larp, as of v0.5.4
+([`901ec6c`](https://github.com/skuza-oss/vodka/commit/901ec6ca149c3440dbd732abfc98f64d00438ffe)).
+**The work is that of skuza-oss**, licensed GPL-3.0. Several of these commits are themselves ports of larp
+pull requests; their numbers are kept in brackets. The patch bears this project's name as committer
+because the code was adapted: to unified memory, to Apple Silicon (which lacks AVX and CLZERO), and to the
+command list lifetimes and audio paths of this branch. Nothing was taken that is specific to discrete GPUs,
+NVIDIA, DLSS, XeSS or the Windows launcher, and nothing from VODKA touches VIne.
+
+| VODKA commit (2026) | Author | What was taken |
+|---|---|---|
+| [`225e47f`](https://github.com/skuza-oss/vodka/commit/225e47f8ad50dae9cbc37cb2e0bc9956072f5c7a) (Dec 10) | skuza-oss | Live draw distance, pedestrian and traffic density settings (#2563); lock-free waiting length |
+| [`a6ec222`](https://github.com/skuza-oss/vodka/commit/a6ec2224bf3268a44305d62939ee0afccbf0660e) (Dec 10) | skuza-oss | Deferred multithreaded command lists (#3863) |
+| [`bcda79b`](https://github.com/skuza-oss/vodka/commit/bcda79bda6e29e756bcb60dd17c4a03e30eb623a) (Dec 9) | skuza-oss | Sharded heap feed (#3859), pager backoff (#3746), CLZERO load-time patch (#4648), multithreaded detiling (#3635) |
+| [`9b6eecb`](https://github.com/skuza-oss/vodka/commit/9b6eecb2712b05f70f436561fdf84c13edd81531) (Dec 9) | skuza-oss | Detiling fix |
+| [`6afd6b4`](https://github.com/skuza-oss/vodka/commit/6afd6b4ce32133a530f03e6863389b401fe58f40) (Dec 9) | skuza-oss | Asynchronous Opus/DSP audio (#3858), O(1) XMA cursor (#3828) |
+| [`8d16ed3`](https://github.com/skuza-oss/vodka/commit/8d16ed318529dd5a9f2bbe4fd8048b3b99f48f2f) (Dec 10) | skuza-oss | Wave 1: span MRU, direct persistent tables, tagged shape index, thread-local thin list pool |
+| [`45c0aaf`](https://github.com/skuza-oss/vodka/commit/45c0aaf97ced56fd249a11e8dcd5c3e3f04e466b) (Dec 10) | skuza-oss | Wave 2: sharded heap feed coalescer, sharded draw counters, list dirty masks |
+| [`6ccc959`](https://github.com/skuza-oss/vodka/commit/6ccc959a94cf775cbf70cd5a79c69ec232a123ea) (Dec 10) | skuza-oss | Wave 3: standing table fast path, list use MRU cache |
+| [`abd2817`](https://github.com/skuza-oss/vodka/commit/abd2817bf8491463417ae187a838944ce23ecca9) (Dec 10) | skuza-oss | Wave 5: lock-free paths in recording |
+| [`2d1dc51`](https://github.com/skuza-oss/vodka/commit/2d1dc514a7b579da8930c9c19357d4967f47db0d) (Dec 10) | skuza-oss | Waves 6 and 7: fewer syscalls and locks on fast paths |
+| [`9ac7af7`](https://github.com/skuza-oss/vodka/commit/9ac7af7ca49d88aaa62e64c9991a6f92f14892d4) (Dec 10) | skuza-oss | Wave 8: batch-aware submission drain, allocation-free send preparation |
+| [`a89d025`](https://github.com/skuza-oss/vodka/commit/a89d025b3f7fccf3d2a0b4e256272c6720c162b2) (Dec 10) | skuza-oss | Phase 1: lock-free heaps |
+| [`0208882`](https://github.com/skuza-oss/vodka/commit/0208882fda7bc255d4723daf8fc0a516fb95af52) (Dec 10) | skuza-oss | Phase 2: send coalescing, batched mip sends, adaptive send preparation, four DirectStorage priority classes |
+| [`43d60e8`](https://github.com/skuza-oss/vodka/commit/43d60e81d818077dfbbbf09c90184da04ab766d0) (Dec 10) | skuza-oss | Phase 3: lock-free host heap fast path, audio worker priorities |
+| [`64253c8`](https://github.com/skuza-oss/vodka/commit/64253c86a4a03652a73f10ede826d9e7931b4165) (Dec 7) | skuza-oss | Round 3.5: send preparation outside the submit lock (credited there to Gimzzy) |
+| [`f57e5a4`](https://github.com/skuza-oss/vodka/commit/f57e5a411579db2e26a36be780c8c8ae8c1424bc) (Dec 10) | skuza-oss | v0.5.1: audio and frame pacing fixes |
+| [`9ce1d88`](https://github.com/skuza-oss/vodka/commit/9ce1d887eb00ee79cb7f100540f69634b7e74a04) (Dec 10) | skuza-oss | v0.5.2: deferred COM pinning, RT compaction checks |
+| [`f12cd37`](https://github.com/skuza-oss/vodka/commit/f12cd372c7b52b3813c2f1d384f1af2175028aaf) (Dec 10) | skuza-oss | Pre-release fixes (the parts that apply here) |
+| [`79a6612`](https://github.com/skuza-oss/vodka/commit/79a6612bbd9483e5804c3438342529732dd5f965) (Dec 11) | skuza-oss | v0.5.3: RT build checks, read lock release, file and completion queue lifetimes (#5466, #5490) |

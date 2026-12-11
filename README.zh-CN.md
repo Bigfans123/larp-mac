@@ -16,12 +16,13 @@
 
 ## 与其他项目的关系
 
-larp-mac 是以下三个项目的独立、非官方下游，不是其中任何一个的发行版。larp-mac 的问题请反馈到这里，不要去打扰上游。
+larp-mac 是以下项目的独立、非官方下游，不是其中任何一个的发行版。larp-mac 的问题请反馈到这里，不要去打扰上游。
 
 | 项目 | 是什么 | larp-mac 怎么用它 | 许可证 |
 |---|---|---|---|
-| **[larpcity/larp](https://github.com/larpcity/larp)**（LarpCity） | 兼容层本体 | **基础项目**：v1.2.3（`eb85fe3`）加 [11 个补丁](patches/larp) | GPL-3.0-or-later |
+| **[larpcity/larp](https://github.com/larpcity/larp)**（LarpCity） | 兼容层本体 | **基础项目**：v1.2.3（`eb85fe3`）加 [12 个补丁](patches/larp) | GPL-3.0-or-later |
 | **[EleshVaishnav/VIne](https://github.com/EleshVaishnav/VIne)** | Direct3D 12 转 Metal，以及 CrossOver Wine 的构建 | **基础项目**：提交 `3f07583` 加 [9 个补丁](patches/VIne) | GPL-3.0 |
+| **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)**（VODKA） | larp 的另一个下游，面向 Windows PC | **移植来源**：v0.5.4 的部分改动经适配后放在 larp 补丁 `0012` | GPL-3.0 |
 | **[virtual-67/Virtual](https://github.com/virtual-67/Virtual)** | 运行 Windows 程序的原生 macOS 启动器 | **启动器由它改写而来**（v0.9.9，`f29f9f2`），[详情](launcher/src/UPSTREAM_NOTICE.md) | LGPL-2.1-or-later |
 
 ```text
@@ -33,7 +34,7 @@ larp-mac 是以下三个项目的独立、非官方下游，不是其中任何�
                           └─ Metal、MetalFX、Metal 光线追踪
 ```
 
-**补丁并不全是我们的成果。** larp 的补丁里有 4 个，搬来的是 larp 贡献者在 v1.2.3 之后做的修复和优化，逐项列在 **[docs/upstream-ports.md](docs/upstream-ports.md)**，并注明作者。移植自其他项目的代码见[致谢](#致谢)。
+**补丁并不全是我们的成果。** larp 的补丁里有 4 个，搬来的是 larp 贡献者在 v1.2.3 之后做的修复和优化；补丁 `0012` 则适配了 VODKA 的 CPU、音频和稳定性改动。两者都逐项列在 **[docs/upstream-ports.md](docs/upstream-ports.md)**，并注明作者。移植自其他项目的代码见[致谢](#致谢)。
 
 仓库只存补丁，不存两份上游源码的副本，这样哪些是这里改的、哪些属于上游，一目了然。
 
@@ -47,6 +48,7 @@ larp-mac 是以下三个项目的独立、非官方下游，不是其中任何�
 - 修复 Apple GPU 上的着色器转换问题（网格着色器限制、非规格化数、图像尺寸查询），并兼容 Wine 的 HLSL 编译器。
 - 关闭硬件光追时的环境光替代方案（移植自 VIne）。
 - DirectStorage 并发读取，在 Wine 的 `Z:` 盘上同样生效；以及[从上游移植的改动](docs/upstream-ports.md)。
+- 来自 VODKA：录制和提交命令列表的 CPU 路径更短；音频处理改为异步；加载时替换 AMD 专有的 CLZERO 指令，免得 Rosetta 每次都陷入异常；为已知的游戏版本提供可实时调整的绘制距离、行人和车流密度。
 
 **VIne**
 - 补齐 larp 需要的 Direct3D 12 接口，包括 Enhanced Barriers。
@@ -115,6 +117,8 @@ rustup toolchain install 1.98.1 --profile minimal -t x86_64-pc-windows-gnullvm -
 | `VICTORY_D3D12_RT=0` | 关闭硬件光追 |
 | `LARP_UPSCALER`、`LARP_UPSCALER_SCALE` | 超分方式（`metalfx`、`off` 等）及质量档位 |
 | `LARP_FRAME_GENERATOR`、`LARP_FRAME_GENERATION` | 插帧方式（`metalfx`）及倍数（`2x`） |
+| `LARP_DRAW_SCALE`、`LARP_CROWD_DENSITY`、`LARP_TRAFFIC_DENSITY` | 绘制距离和密度，百分比（默认 100）；larp 的游戏内设置里也能调 |
+| `LARP_PATCH_CLZERO=0` | 不在加载时替换 CLZERO，仍走异常模拟 |
 
 默认值见 [`run-larp-metal.sh`](run-larp-metal.sh)，larp 自身的变量见[它的文档](https://github.com/larpcity/larp/blob/main/docs/environment-variables.md)。
 
@@ -130,10 +134,12 @@ rustup toolchain install 1.98.1 --profile minimal -t x86_64-pc-windows-gnullvm -
 | 12 月 8 日 21:52 | 1080p | 19 (9–20) | **38** (15–41) |
 | 12 月 8 日 21:58 | 936p | 18 (5–22) | **36** (6–43) |
 | 12 月 9 日 09:58 | 936p | 17 (4–23) | **35** (8–45) |
+| 12 月 11 日 11:13 | 936p | 20 (8–23) | **41** (18–45) |
 
 每个数字都是进入游戏世界后，日志中约 5 秒一段的帧率的中位数；括号内是第 10 到第 90 百分位，包含加载和卡顿。各次会话的场景不同，不能用来横向比较版本或分辨率。
 
-- 只有最后一次用的是当前补丁。那次的最后几分钟，这台 Mac 上还在跑别的编译任务；在此之前，中位数是渲染 19 fps、上屏 38 fps。
+- 只有最后一次用的是当前补丁（含 VODKA 移植），之前几次用的是补丁 `0001` 到 `0011`。
+- 最后一次里，GPU 在大部分时间都处于忙碌状态：十个窗口里有九个在 83% 以上，之前是 30–50%。larp 每帧准备工作的 CPU 耗时变化不大（中位数约 6 ms），所以低谷的改善比中位数明显。
 - 插帧让画面更流畅，但操作响应仍取决于渲染帧率。
 - 仍会出现一秒以上的停顿。
 
@@ -160,6 +166,7 @@ rustup toolchain install 1.98.1 --profile minimal -t x86_64-pc-windows-gnullvm -
 - **larp / LarpCity** 及[其贡献者](https://github.com/larpcity/larp#credits-contributors--license)，以及最初的 `larp` 作者 **CNF**。
 - **VIctory**，作者 Marvisak 及贡献者，larp 就是由它修改而来。
 - **VIne**，作者 Elesh Vaishnav 及贡献者。larp 补丁里的环境光替代方案和网格着色器尺寸计算移植自 VIne；VIne 的环境光部分又源自 **Belobug** 的分支和 **avatarmanz** 的屏幕空间估算。
+- **VODKA**，作者 skuza-oss，补丁 `0012` 的来源；其中的发送准备优化出自 Gimzzy。
 - **Virtual**，作者 Daniel Özdek。
 - **ReVIctory**（staticman256）、**Victory-xmem** 和 **CNF-Larp**：从上游 larp 移植的改动里，有一部分源自它们。
 - **[Darner](https://github.com/tyr0nsur/Darner)** 和 **XCL**：larp 使用或参考了它们。
